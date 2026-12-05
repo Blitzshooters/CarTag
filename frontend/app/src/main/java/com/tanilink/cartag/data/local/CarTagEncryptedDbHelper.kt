@@ -66,6 +66,7 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
                 reid_embedding_json TEXT NOT NULL,
                 first_frame INTEGER NOT NULL,
                 last_frame INTEGER NOT NULL,
+                snapshot_url TEXT,
                 FOREIGN KEY(local_job_id) REFERENCES video_jobs_local(id) ON DELETE CASCADE
             )
             """.trimIndent()
@@ -73,9 +74,9 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS car_tags_local")
-        db.execSQL("DROP TABLE IF EXISTS video_jobs_local")
-        onCreate(db)
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE car_tags_local ADD COLUMN snapshot_url TEXT") }
+        }
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -128,6 +129,7 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
                     put("reid_embedding_json", gson.toJson(tag.reidEmbedding ?: emptyList<Double>()))
                     put("first_frame", tag.firstFrame)
                     put("last_frame", tag.lastFrame)
+                    put("snapshot_url", tag.snapshotUrl)
                 }
                 db.insertOrThrow("car_tags_local", null, tagValues)
             }
@@ -175,6 +177,10 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
         return result
     }
 
+    fun deleteJob(remoteJobId: Long) {
+        writableDatabase.delete("video_jobs_local", "remote_job_id = ?", arrayOf(remoteJobId.toString()))
+    }
+
     private fun getTagsForLocalJob(db: SQLiteDatabase, localJobId: Long): List<CarTagDto> {
         val list = mutableListOf<CarTagDto>()
         val listType = object : TypeToken<List<Double>>() {}.type
@@ -182,6 +188,7 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
             "SELECT * FROM car_tags_local WHERE local_job_id = ? ORDER BY id ASC",
             arrayOf(localJobId.toString())
         ).use { c ->
+            val snapIdx = c.getColumnIndex("snapshot_url")
             while (c.moveToNext()) {
                 val embJson = c.getString(c.getColumnIndexOrThrow("reid_embedding_json"))
                 val emb: List<Double> = gson.fromJson(embJson, listType) ?: emptyList()
@@ -197,7 +204,7 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
                         reidEmbedding = emb,
                         firstFrame = c.getInt(c.getColumnIndexOrThrow("first_frame")),
                         lastFrame = c.getInt(c.getColumnIndexOrThrow("last_frame")),
-                        snapshotUrl = null
+                        snapshotUrl = if (snapIdx >= 0) c.getString(snapIdx) else null
                     )
                 )
             }
@@ -207,7 +214,7 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "cartag_encrypted.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
     }
 }
 

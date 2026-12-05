@@ -32,6 +32,7 @@ class AiPipelineService
         string $outputVideoPath,
         string $snapshotsDir,
         float $confidenceThreshold,
+        ?float $detectFps,
         string $callbackUrl,
     ): array {
         $resp = Http::timeout(15)->post("{$this->baseUrl}/process", [
@@ -40,6 +41,7 @@ class AiPipelineService
             'output_video_path' => $outputVideoPath,
             'snapshots_dir' => $snapshotsDir,
             'confidence_threshold' => $confidenceThreshold,
+            'detect_fps' => $detectFps,
             'callback_url' => $callbackUrl,
         ]);
 

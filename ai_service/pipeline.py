@@ -360,6 +360,7 @@ class CarPipeline:
         output_video_path: Path,
         snapshots_dir: Path,
         confidence_threshold: float = 0.50,
+        detect_fps: float | None = None,
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         meta = self.validate_video(video_path)
@@ -373,6 +374,11 @@ class CarPipeline:
         width, height = meta["width"], meta["height"]
         fps_in = meta["fps_input"] or 30.0
         total_frames = meta["total_frames"]
+
+        target_detect_fps = min(float(detect_fps), fps_in) if (detect_fps and detect_fps > 0) else fps_in
+        sample_interval = fps_in / max(target_detect_fps, 1.0)
+        next_sample_idx = 0.0
+        last_drawn_boxes: list[tuple[list[int], list[int] | None, str]] = []
 
         writer = self._create_video_writer(output_video_path, width, height, fps_in)
 
@@ -393,9 +399,33 @@ class CarPipeline:
                     break
                 processed_frames += 1
 
+                if (processed_frames - 1) + 1e-6 < next_sample_idx:
+                    # Skip AI detection on this frame, reuse last bounding boxes for smooth preview
+                    for car_box, p_box, lbl in last_drawn_boxes:
+                        cv2.rectangle(frame, (car_box[0], car_box[1]), (car_box[2], car_box[3]), (16, 185, 129), 2)
+                        if p_box is not None:
+                            cv2.rectangle(frame, (p_box[0], p_box[1]), (p_box[2], p_box[3]), (245, 158, 11), 2)
+                        (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                        cv2.rectangle(frame, (car_box[0], max(0, car_box[1] - th - 10)), (car_box[0] + tw + 10, car_box[1]), (16, 185, 129), -1)
+                        cv2.putText(frame, lbl, (car_box[0] + 5, max(15, car_box[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (15, 23, 42), 2, cv2.LINE_AA)
+                    writer.write(frame)
+                    if progress_cb and (processed_frames % 10 == 0 or processed_frames == total_frames):
+                        elapsed = max(time.perf_counter() - pipeline_start, 1e-6)
+                        progress_cb({
+                            "processed_frames": processed_frames,
+                            "total_frames": total_frames,
+                            "fps_processing": round(processed_frames / elapsed, 2),
+                            "total_vehicles": len(tracks),
+                        })
+                    continue
+
+                next_sample_idx += sample_interval
+                last_drawn_boxes = []
+                clean_frame = frame.copy()
+
                 # 1. Detect & track cars (YOLO26n COCO GPU, classes=[2])
                 t0 = time.perf_counter()
-                detections = self.car_detector.track_frame(frame, conf=confidence_threshold)
+                detections = self.car_detector.track_frame(clean_frame, conf=confidence_threshold)
                 t1 = time.perf_counter()
                 stage_totals["deteksi_mobil_ms"] += (t1 - t0) * 1000.0
 
@@ -407,7 +437,7 @@ class CarPipeline:
                     if x2c <= x1c or y2c <= y1c:
                         continue
 
-                    car_crop = frame[y1c:y2c, x1c:x2c]
+                    car_crop = clean_frame[y1c:y2c, x1c:x2c]
 
                     if tid not in tracks:
                         tracks[tid] = CarTagID(
@@ -500,6 +530,7 @@ class CarPipeline:
                         2,
                         cv2.LINE_AA,
                     )
+                    last_drawn_boxes.append(([x1c, y1c, x2c, y2c], plate_box_abs, label))
 
                 writer.write(frame)
 

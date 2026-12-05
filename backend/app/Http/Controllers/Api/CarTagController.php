@@ -9,6 +9,7 @@ use App\Services\AiPipelineService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -52,10 +53,12 @@ class CarTagController extends Controller
         $validated = $request->validate([
             'video' => ['required', 'file', 'mimes:mp4,mov,avi,mkv', 'max:512000'],
             'confidence_threshold' => ['nullable', 'numeric', 'min:0.05', 'max:0.95'],
+            'detect_fps' => ['nullable', 'numeric', 'min:1', 'max:120'],
         ]);
 
         $file = $request->file('video');
         $threshold = (float) ($validated['confidence_threshold'] ?? 0.50);
+        $detectFps = isset($validated['detect_fps']) ? (float) $validated['detect_fps'] : null;
 
         $storedRelative = $file->store('cartag/uploads', 'local');
         $absInput = Storage::disk('local')->path($storedRelative);
@@ -65,6 +68,7 @@ class CarTagController extends Controller
             'stored_path' => $storedRelative,
             'status' => 'processing',
             'confidence_threshold' => $threshold,
+            'detect_fps' => $detectFps,
         ]);
 
         $annotatedRelative = "cartag/outputs/job_{$job->id}_annotated.mp4";
@@ -82,6 +86,7 @@ class CarTagController extends Controller
                 outputVideoPath: $absOutput,
                 snapshotsDir: $snapshotsDir,
                 confidenceThreshold: $threshold,
+                detectFps: $detectFps,
                 callbackUrl: $callbackUrl,
             );
         } catch (\Throwable $e) {
@@ -224,6 +229,10 @@ class CarTagController extends Controller
         if ($job->annotated_video_path) {
             Storage::disk('local')->delete($job->annotated_video_path);
         }
+        $snapshotsDir = Storage::disk('local')->path("cartag/snapshots/job_{$job->id}");
+        if (File::isDirectory($snapshotsDir)) {
+            File::deleteDirectory($snapshotsDir);
+        }
         $job->delete();
 
         return response()->json(['deleted' => true]);
@@ -252,6 +261,9 @@ class CarTagController extends Controller
         }
 
         if ($status === 'completed') {
+            if ($job->status === 'completed' && $job->carTags()->exists()) {
+                return;
+            }
             DB::transaction(function () use ($job, $payload) {
                 $meta = $payload['meta'] ?? [];
                 $job->update([
@@ -297,6 +309,7 @@ class CarTagController extends Controller
             'original_filename' => $job->original_filename,
             'status' => $job->status,
             'confidence_threshold' => $job->confidence_threshold,
+            'detect_fps' => $job->detect_fps,
             'resolution' => $job->resolution,
             'fps_input' => $job->fps_input,
             'duration_seconds' => $job->duration_seconds,

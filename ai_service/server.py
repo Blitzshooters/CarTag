@@ -54,6 +54,7 @@ class ProcessRequest(BaseModel):
     output_video_path: str
     snapshots_dir: str
     confidence_threshold: float = Field(default=0.50, ge=0.05, le=0.95)
+    detect_fps: float | None = Field(default=None, ge=1.0, le=120.0)
     callback_url: str | None = None
 
 
@@ -95,6 +96,7 @@ def _run_job(req: ProcessRequest) -> None:
             output_video_path=Path(req.output_video_path),
             snapshots_dir=Path(req.snapshots_dir),
             confidence_threshold=req.confidence_threshold,
+            detect_fps=req.detect_fps,
             progress_cb=on_progress,
         )
         final_payload = {"status": "completed", **result}

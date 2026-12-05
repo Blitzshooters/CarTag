@@ -5,6 +5,7 @@ import okhttp3.OkHttpClient
 import okhttp3.RequestBody
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Multipart
 import retrofit2.http.POST
@@ -23,11 +24,15 @@ interface CarTagApiService {
     @POST("api/v1/jobs")
     suspend fun uploadVideo(
         @Part video: MultipartBody.Part,
-        @Part("confidence_threshold") confidenceThreshold: RequestBody
+        @Part("confidence_threshold") confidenceThreshold: RequestBody,
+        @Part("detect_fps") detectFps: RequestBody
     ): JobResponse
 
     @GET("api/v1/jobs/{id}")
     suspend fun getJob(@Path("id") id: Long): JobResponse
+
+    @DELETE("api/v1/jobs/{id}")
+    suspend fun deleteJob(@Path("id") id: Long)
 }
 
 object CarTagApiClient {

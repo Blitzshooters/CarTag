@@ -1,12 +1,20 @@
 package com.tanilink.cartag.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,11 +23,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -27,6 +37,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
@@ -40,15 +51,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -60,9 +84,52 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.tanilink.cartag.R
 import com.tanilink.cartag.data.remote.CarTagDto
 import com.tanilink.cartag.data.remote.VideoJobDto
-import kotlin.math.sqrt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.URL
+
+private object SnapshotBitmapCache {
+    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(8 * 1024, 32 * 1024)
+    private val cache = object : LruCache<String, Bitmap>(maxKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    private fun diskFile(ctx: android.content.Context, url: String): File {
+        val dir = File(ctx.filesDir, "snapshots_cache").apply { mkdirs() }
+        val hash = url.hashCode().toUInt().toString(16) + "_" + url.substringAfterLast('/', "snap")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(dir, "$hash.jpg")
+    }
+
+    fun getMemory(url: String?): Bitmap? = if (url.isNullOrBlank()) null else cache.get(url)
+
+    suspend fun getOrLoad(ctx: android.content.Context, url: String?): Bitmap? {
+        if (url.isNullOrBlank()) return null
+        cache.get(url)?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            val file = diskFile(ctx, url)
+            if (file.exists() && file.length() > 0L) {
+                val diskBmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+                if (diskBmp != null) {
+                    cache.put(url, diskBmp)
+                    return@withContext diskBmp
+                }
+            }
+            val bytes = runCatching { URL(url).openStream().use { it.readBytes() } }.getOrNull()
+                ?: return@withContext null
+            val netBmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+                ?: return@withContext null
+            runCatching { file.writeBytes(bytes) }
+            cache.put(url, netBmp)
+            netBmp
+        }
+    }
+}
 
 private enum class NavTab(val label: String) {
     DETECT("Deteksi"),
@@ -125,6 +192,47 @@ fun CarTagApp(
         if (uri != null) vm.onVideoSelected(uri)
     }
 
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraName by remember { mutableStateOf<String?>(null) }
+
+    val cameraVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            vm.onVideoSelected(uri, pendingCameraName)
+            currentTab = NavTab.DETECT
+        }
+    }
+
+    fun launchCameraRecorder() {
+        val recDir = File(context.cacheDir, "recordings").apply { mkdirs() }
+        val fileName = "rekam_${System.currentTimeMillis()}.mp4"
+        val outFile = File(recDir, fileName)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        pendingCameraUri = uri
+        pendingCameraName = fileName
+        cameraVideoLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchCameraRecorder()
+    }
+
+    fun onRecordCameraClick() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchCameraRecorder()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     val colors = MaterialTheme.colorScheme
 
     Scaffold(
@@ -137,29 +245,28 @@ fun CarTagApp(
                 ),
                 title = {
                     Column {
-                        Text("CarTag ID", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text(
-                            state.healthText,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (state.isGpuOnline) colors.primary else colors.tertiary
-                        )
+                        Text("CarTag ID", fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (state.isGpuOnline) colors.primary else colors.tertiary)
+                            )
+                            Text(
+                                state.healthText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 actions = {
-                    AssistChip(
-                        onClick = {},
-                        leadingIcon = {
-                            Icon(
-                                Icons.Default.Lock,
-                                contentDescription = "Encrypted",
-                                tint = colors.primary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        },
-                        label = { Text("AES-256", fontSize = 11.sp, color = colors.primary) }
-                    )
                     IconButton(onClick = onToggleTheme) {
                         Icon(
                             imageVector = if (isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -174,76 +281,155 @@ fun CarTagApp(
             )
         },
         bottomBar = {
-            Column {
-                Surface(color = colors.surfaceVariant, tonalElevation = 2.dp) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    ) {
-                        val job = state.currentJob
-                        val progress = if (job != null && job.totalFrames > 0) {
-                            (job.processedFrames.toFloat() / job.totalFrames.toFloat()).coerceIn(0f, 1f)
-                        } else 0f
-                        if (state.isProcessing) {
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 6.dp),
-                                color = colors.primary,
-                                trackColor = colors.outlineVariant
-                            )
-                        }
-                        Text(
-                            state.statusText,
+            val job = state.currentJob
+            val rawProgress = if (job != null && job.totalFrames > 0) {
+                (job.processedFrames.toFloat() / job.totalFrames.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+            val animatedProgress by animateFloatAsState(
+                targetValue = if (state.isProcessing) rawProgress.coerceAtLeast(0.06f) else 0f,
+                label = "rekamRingProgress"
+            )
+
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = colors.outlineVariant, thickness = 1.dp)
+                    Surface(color = colors.surfaceVariant) {
+                        ContinuousTickerText(
+                            text = state.statusText,
                             color = colors.onSurfaceVariant,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(32.dp)
+                        )
+                    }
+                    HorizontalDivider(color = colors.outlineVariant, thickness = 0.5.dp)
+
+                    NavigationBar(
+                        containerColor = colors.surface,
+                        tonalElevation = 0.dp
+                    ) {
+                        NavigationBarItem(
+                            selected = currentTab == NavTab.DETECT,
+                            onClick = { currentTab = NavTab.DETECT },
+                            icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
+                            label = { Text(NavTab.DETECT.label, maxLines = 1) }
+                        )
+                        NavigationBarItem(
+                            selected = currentTab == NavTab.RESULTS,
+                            onClick = { currentTab = NavTab.RESULTS },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (showResultsBadge) {
+                                            Badge { Text("$activeVehicles") }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.DirectionsCar, contentDescription = null)
+                                }
+                            },
+                            label = { Text("Hasil", maxLines = 1) }
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        NavigationBarItem(
+                            selected = currentTab == NavTab.HISTORY,
+                            onClick = { currentTab = NavTab.HISTORY },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (showHistoryBadge) {
+                                            val diff = historyCount - seenHistoryCount
+                                            Badge { Text("$diff") }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.History, contentDescription = null)
+                                }
+                            },
+                            label = { Text(NavTab.HISTORY.label, maxLines = 1) }
+                        )
+                        NavigationBarItem(
+                            selected = false,
+                            onClick = vm::refreshAll,
+                            icon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                            label = { Text("Refresh", maxLines = 1) }
                         )
                     }
                 }
 
-                NavigationBar(containerColor = colors.surface) {
-                    NavigationBarItem(
-                        selected = currentTab == NavTab.DETECT,
-                        onClick = { currentTab = NavTab.DETECT },
-                        icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
-                        label = { Text(NavTab.DETECT.label) }
-                    )
-                    NavigationBarItem(
-                        selected = currentTab == NavTab.RESULTS,
-                        onClick = { currentTab = NavTab.RESULTS },
-                        icon = {
-                            BadgedBox(
-                                badge = {
-                                    if (showResultsBadge) {
-                                        Badge { Text("$activeVehicles") }
-                                    }
-                                }
-                            ) {
-                                Icon(Icons.Default.DirectionsCar, contentDescription = null)
+                // Prominent floating center Camera Record button whose top ring aligns flush with the status strip top edge
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(78.dp)
+                            .clickable(onClick = ::onRecordCameraClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val trackColor = colors.outlineVariant
+                        val activeColor = colors.primary
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val strokePx = 5.dp.toPx()
+                            val inset = strokePx / 2f
+                            val arcSize = androidx.compose.ui.geometry.Size(
+                                size.width - strokePx,
+                                size.height - strokePx
+                            )
+                            drawArc(
+                                color = trackColor,
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                size = arcSize,
+                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                            )
+                            if (animatedProgress > 0f) {
+                                drawArc(
+                                    color = activeColor,
+                                    startAngle = -90f,
+                                    sweepAngle = 360f * animatedProgress,
+                                    useCenter = false,
+                                    topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                )
                             }
-                        },
-                        label = { Text(NavTab.RESULTS.label) }
-                    )
-                    NavigationBarItem(
-                        selected = currentTab == NavTab.HISTORY,
-                        onClick = { currentTab = NavTab.HISTORY },
-                        icon = {
-                            BadgedBox(
-                                badge = {
-                                    if (showHistoryBadge) {
-                                        val diff = historyCount - seenHistoryCount
-                                        Badge { Text("$diff") }
-                                    }
-                                }
-                            ) {
-                                Icon(Icons.Default.History, contentDescription = null)
-                            }
-                        },
-                        label = { Text(NavTab.HISTORY.label) }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .shadow(8.dp, CircleShape, ambientColor = colors.primary, spotColor = colors.primary)
+                                .clip(CircleShape)
+                                .border(2.dp, colors.surface, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_launcher_background),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Image(
+                                painter = painterResource(R.drawable.ic_launcher_foreground),
+                                contentDescription = "Rekam Video dengan Kamera",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "Rekam",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.primary
                     )
                 }
             }
@@ -263,13 +449,15 @@ fun CarTagApp(
                     onOpenFullscreen = { url -> fullscreenVideoUrl = url },
                     onPickFile = { videoPicker.launch("video/*") },
                     onConfidenceChange = vm::setConfidence,
+                    onDetectFpsChange = vm::setDetectFps,
                     onProcess = vm::processSelectedVideo
                 )
 
                 NavTab.RESULTS -> ResultsAndReidScreen(
                     state = state,
                     onSaveLocal = { vm.saveCurrentJobEncrypted() },
-                    onMatchReid = vm::matchReid
+                    onMatchReid = vm::matchReid,
+                    onClearReidMatch = vm::clearReidMatch
                 )
 
                 NavTab.HISTORY -> EncryptedHistoryScreen(
@@ -278,7 +466,8 @@ fun CarTagApp(
                     onSelectJob = {
                         vm.loadLocalJob(it)
                         currentTab = NavTab.DETECT
-                    }
+                    },
+                    onDeleteJob = vm::deleteLocalJob
                 )
             }
         }
@@ -352,6 +541,7 @@ private fun DetectAndPreviewScreen(
     onOpenFullscreen: (String) -> Unit,
     onPickFile: () -> Unit,
     onConfidenceChange: (Float) -> Unit,
+    onDetectFpsChange: (Int) -> Unit,
     onProcess: () -> Unit
 ) {
     val job = state.currentJob
@@ -418,6 +608,19 @@ private fun DetectAndPreviewScreen(
                     onValueChange = onConfidenceChange,
                     valueRange = 0.10f..0.90f
                 )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Deteksi Frame / Detik: ${state.detectFps} / ${state.maxVideoFps} fps",
+                    color = colors.primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Slider(
+                    value = state.detectFps.toFloat(),
+                    onValueChange = { onDetectFpsChange(kotlin.math.round(it).toInt()) },
+                    valueRange = 1f..state.maxVideoFps.toFloat().coerceAtLeast(1f),
+                    steps = (state.maxVideoFps - 2).coerceAtLeast(0)
+                )
             }
         }
 
@@ -473,7 +676,8 @@ private fun DetectAndPreviewScreen(
 private fun ResultsAndReidScreen(
     state: CarTagUiState,
     onSaveLocal: () -> Unit,
-    onMatchReid: (CarTagDto, CarTagDto) -> Unit
+    onMatchReid: (CarTagDto, CarTagDto) -> Unit,
+    onClearReidMatch: () -> Unit
 ) {
     val job = state.currentJob
     val colors = MaterialTheme.colorScheme
@@ -482,12 +686,9 @@ private fun ResultsAndReidScreen(
     var selectedA by remember(tags) { mutableStateOf(tags.firstOrNull()) }
     var selectedB by remember(tags) { mutableStateOf(tags.getOrNull(1) ?: tags.firstOrNull()) }
     var pickerTarget by remember { mutableStateOf<String?>(null) } // "A" or "B"
+    var previewTag by remember { mutableStateOf<CarTagDto?>(null) }
 
-    val similarityScore = remember(selectedA, selectedB) {
-        val a = selectedA
-        val b = selectedB
-        if (a != null && b != null) computeCosine(a, b) else null
-    }
+    val similarityScore = state.reidMatchScore
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -535,8 +736,10 @@ private fun ResultsAndReidScreen(
                         ReidSelectorCard(
                             label = "Mobil A",
                             tag = selectedA,
+                            serverUrl = state.serverUrl,
                             modifier = Modifier.weight(1f),
-                            onClick = { pickerTarget = "A" }
+                            onClick = { pickerTarget = "A" },
+                            onImageClick = { selectedA?.let { previewTag = it } }
                         )
                         Icon(
                             Icons.AutoMirrored.Filled.CompareArrows,
@@ -546,8 +749,10 @@ private fun ResultsAndReidScreen(
                         ReidSelectorCard(
                             label = "Mobil B",
                             tag = selectedB,
+                            serverUrl = state.serverUrl,
                             modifier = Modifier.weight(1f),
-                            onClick = { pickerTarget = "B" }
+                            onClick = { pickerTarget = "B" },
+                            onImageClick = { selectedB?.let { previewTag = it } }
                         )
                     }
 
@@ -622,7 +827,11 @@ private fun ResultsAndReidScreen(
         }
 
         items(tags, key = { "${it.id}_${it.cartagCode}" }) { tag ->
-            CarTagRow(tag)
+            CarTagRow(
+                tag = tag,
+                serverUrl = state.serverUrl,
+                onImageClick = { previewTag = tag }
+            )
         }
     }
 
@@ -630,11 +839,21 @@ private fun ResultsAndReidScreen(
         ReidSearchBottomSheet(
             title = if (pickerTarget == "A") "Pilih Mobil A" else "Pilih Mobil B",
             tags = tags,
+            serverUrl = state.serverUrl,
             onSelect = { chosen ->
                 if (pickerTarget == "A") selectedA = chosen else selectedB = chosen
+                onClearReidMatch()
                 pickerTarget = null
             },
             onDismiss = { pickerTarget = null }
+        )
+    }
+
+    if (previewTag != null) {
+        SnapshotPreviewDialog(
+            tag = previewTag!!,
+            serverUrl = state.serverUrl,
+            onDismiss = { previewTag = null }
         )
     }
 }
@@ -643,8 +862,10 @@ private fun ResultsAndReidScreen(
 private fun ReidSelectorCard(
     label: String,
     tag: CarTagDto?,
+    serverUrl: String,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onImageClick: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
@@ -655,7 +876,16 @@ private fun ReidSelectorCard(
             .padding(10.dp)
     ) {
         Text(label, fontSize = 10.sp, color = colors.secondary, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(6.dp))
+        VehicleSnapshotImage(
+            snapshotUrl = resolveVideoUrl(tag?.snapshotUrl, serverUrl),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(82.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = tag?.snapshotUrl != null, onClick = onImageClick)
+        )
+        Spacer(Modifier.height(6.dp))
         Text(
             tag?.cartagCode ?: "Pilih...",
             fontSize = 14.sp,
@@ -679,6 +909,7 @@ private fun ReidSelectorCard(
 private fun ReidSearchBottomSheet(
     title: String,
     tags: List<CarTagDto>,
+    serverUrl: String,
     onSelect: (CarTagDto) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -757,7 +988,7 @@ private fun ReidSearchBottomSheet(
             ) {
                 items(filtered, key = { "${it.id}_${it.cartagCode}" }) { tag ->
                     Box(modifier = Modifier.clickable { onSelect(tag) }) {
-                        CarTagRow(tag)
+                        CarTagRow(tag = tag, serverUrl = serverUrl)
                     }
                 }
             }
@@ -765,30 +996,16 @@ private fun ReidSearchBottomSheet(
     }
 }
 
-private fun computeCosine(a: CarTagDto, b: CarTagDto): Double {
-    val embA = a.reidEmbedding ?: emptyList()
-    val embB = b.reidEmbedding ?: emptyList()
-    val n = minOf(embA.size, embB.size)
-    if (n == 0) return 0.0
-    var dot = 0.0
-    var normA = 0.0
-    var normB = 0.0
-    for (i in 0 until n) {
-        dot += embA[i] * embB[i]
-        normA += embA[i] * embA[i]
-        normB += embB[i] * embB[i]
-    }
-    val denom = sqrt(normA) * sqrt(normB)
-    return if (denom > 1e-8) dot / denom else 0.0
-}
-
 @Composable
 private fun EncryptedHistoryScreen(
     cipherVersion: String,
     jobs: List<VideoJobDto>,
-    onSelectJob: (VideoJobDto) -> Unit
+    onSelectJob: (VideoJobDto) -> Unit,
+    onDeleteJob: (VideoJobDto) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    var jobToDelete by remember { mutableStateOf<VideoJobDto?>(null) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -828,7 +1045,7 @@ private fun EncryptedHistoryScreen(
                 )
             }
         } else {
-            items(jobs) { job ->
+            items(jobs, key = { it.id }) { job ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colors.surface),
                     modifier = Modifier
@@ -836,23 +1053,55 @@ private fun EncryptedHistoryScreen(
                         .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))
                         .clickable { onSelectJob(job) }
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            job.originalFilename,
-                            color = colors.onSurface,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "${job.totalVehicles} mobil • ${"%.1f".format(job.fpsProcessing)} FPS • ${"%.1f".format(job.avgLatencyMs)} ms",
-                            color = colors.primary,
-                            fontSize = 12.sp
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                job.originalFilename,
+                                color = colors.onSurface,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "${job.totalVehicles} mobil • ${"%.1f".format(job.fpsProcessing)} FPS • ${"%.1f".format(job.avgLatencyMs)} ms",
+                                color = colors.primary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        IconButton(onClick = { jobToDelete = job }) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Hapus riwayat",
+                                tint = colors.error
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (jobToDelete != null) {
+        val target = jobToDelete!!
+        AlertDialog(
+            onDismissRequest = { jobToDelete = null },
+            title = { Text("Hapus Riwayat Deteksi?") },
+            text = { Text("Riwayat \"${target.originalFilename}\" akan dihapus dari database terenkripsi dan server.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteJob(target)
+                    jobToDelete = null
+                }) { Text("Hapus", color = colors.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { jobToDelete = null }) { Text("Batal") }
+            }
+        )
     }
 }
 
@@ -1001,6 +1250,56 @@ private fun FullscreenVideoOverlay(
 }
 
 @Composable
+private fun ContinuousTickerText(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val speedPxPerSec = remember(density) { with(density) { 48.dp.toPx() } }
+    var containerWidth by remember { mutableIntStateOf(0) }
+    var textWidth by remember { mutableIntStateOf(0) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(containerWidth, textWidth) {
+        if (containerWidth <= 0 || textWidth <= 0) return@LaunchedEffect
+        offsetX = containerWidth.toFloat()
+        var lastTimeNanos = 0L
+        while (true) {
+            withFrameNanos { frameNanos ->
+                if (lastTimeNanos != 0L) {
+                    val dt = (frameNanos - lastTimeNanos) / 1_000_000_000f
+                    offsetX -= speedPxPerSec * dt
+                    if (offsetX < -textWidth.toFloat()) {
+                        offsetX = containerWidth.toFloat()
+                    }
+                }
+                lastTimeNanos = frameNanos
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .onSizeChanged { containerWidth = it.width },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 12.sp,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .wrapContentWidth(unbounded = true)
+                .onSizeChanged { textWidth = it.width }
+                .offset { androidx.compose.ui.unit.IntOffset(offsetX.toInt(), 0) }
+        )
+    }
+}
+
+@Composable
 private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(
@@ -1031,18 +1330,139 @@ private fun MetricTile(label: String, value: String, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun CarTagRow(tag: CarTagDto) {
+private fun VehicleSnapshotImage(snapshotUrl: String?, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    var bitmap by remember(snapshotUrl) { mutableStateOf(SnapshotBitmapCache.getMemory(snapshotUrl)) }
+
+    LaunchedEffect(snapshotUrl) {
+        bitmap = SnapshotBitmapCache.getOrLoad(context, snapshotUrl)
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = "Potongan Kendaraan",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .background(colors.surface)
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Default.DirectionsCar,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SnapshotPreviewDialog(
+    tag: CarTagDto,
+    serverUrl: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val url = resolveVideoUrl(tag.snapshotUrl, serverUrl)
+    var bitmap by remember(url) { mutableStateOf(SnapshotBitmapCache.getMemory(url)) }
+
+    LaunchedEffect(url) {
+        bitmap = SnapshotBitmapCache.getOrLoad(context, url)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .background(colors.surface, RoundedCornerShape(16.dp))
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(16.dp))
+                .padding(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "${tag.cartagCode} (${tag.trackId})",
+                        color = colors.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        "${tag.vehicleType.uppercase()} • ${tag.plateNumber}",
+                        color = colors.secondary,
+                        fontSize = 12.sp
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Tutup", tint = colors.onSurface)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 200.dp, max = 420.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = tag.cartagCode,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    CircularProgressIndicator(color = colors.primary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CarTagRow(
+    tag: CarTagDto,
+    serverUrl: String = "",
+    onImageClick: (() -> Unit)? = null
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
             .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
+        VehicleSnapshotImage(
+            snapshotUrl = resolveVideoUrl(tag.snapshotUrl, serverUrl),
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .let { mod ->
+                    if (onImageClick != null && tag.snapshotUrl != null) {
+                        mod.clickable(onClick = onImageClick)
+                    } else mod
+                }
+        )
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 "${tag.cartagCode} (${tag.trackId})",
                 color = colors.onSurface,

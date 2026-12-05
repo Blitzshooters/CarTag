@@ -306,8 +306,20 @@
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 8px;
         }
         .history-item:hover { border-color: var(--info); }
+        .history-del {
+            border: none;
+            background: transparent;
+            color: var(--muted);
+            cursor: pointer;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 13px;
+            line-height: 1;
+        }
+        .history-del:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
 
         .reid-box {
             background: var(--panel-alt);
@@ -319,14 +331,79 @@
             gap: 8px;
             font-size: 12px;
         }
-        .reid-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; }
+        .reid-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+        .reid-thumbs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        .reid-thumb-card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            min-width: 0;
+        }
+        .reid-thumb-card img {
+            width: 100%;
+            height: 76px;
+            object-fit: cover;
+            border-radius: 6px;
+            background: var(--video-bg);
+            display: block;
+            cursor: zoom-in;
+            transition: transform 0.15s ease;
+        }
+        .reid-thumb-card img:hover { transform: scale(1.02); }
+        .img-modal {
+            position: fixed;
+            inset: 0;
+            background: rgba(2, 6, 23, 0.85);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+            padding: 20px;
+        }
+        .img-modal.open { display: flex; }
+        .img-modal-card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px;
+            max-width: 92vw;
+            max-height: 90vh;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .img-modal-card img {
+            max-width: 85vw;
+            max-height: 75vh;
+            object-fit: contain;
+            border-radius: 8px;
+            background: #020617;
+        }
+        .reid-thumb-empty {
+            width: 100%;
+            height: 76px;
+            border-radius: 6px;
+            background: var(--panel-alt);
+            border: 1px dashed var(--border);
+            display: grid;
+            place-items: center;
+            color: var(--muted);
+            font-size: 11px;
+        }
         select {
             background: var(--panel);
             color: var(--text);
             border: 1px solid var(--border);
             border-radius: 6px;
-            padding: 6px;
+            padding: 7px 8px;
             font-size: 12px;
+            width: 100%;
+            min-width: 0;
+            text-overflow: ellipsis;
         }
 
         footer {
@@ -399,6 +476,11 @@
                 <button type="button" class="preset-btn" data-conf="0.75">0.75</button>
             </div>
             <input type="range" id="confSlider" min="0.10" max="0.90" step="0.05" value="0.50">
+        </div>
+
+        <div>
+            <label>Deteksi Frame / Detik: <span id="detectFpsLabel" style="color:var(--accent)">30</span> / <span id="maxFpsLabel">30</span> fps</label>
+            <input type="range" id="detectFpsSlider" min="1" max="30" step="1" value="30">
         </div>
 
         <button type="button" class="btn btn-primary" id="btnProcess" disabled>Proses Video (GPU)</button>
@@ -490,8 +572,18 @@
             <div class="reid-row">
                 <select id="reidSelectA"><option value="">Mobil A</option></select>
                 <select id="reidSelectB"><option value="">Mobil B</option></select>
-                <button type="button" class="btn btn-secondary" id="btnMatchReid" style="padding:6px 10px;">Cocokkan</button>
             </div>
+            <div class="reid-thumbs">
+                <div class="reid-thumb-card">
+                    <div id="reidThumbA" class="reid-thumb-empty">Potongan Mobil A</div>
+                    <div id="reidCapA" style="font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">-</div>
+                </div>
+                <div class="reid-thumb-card">
+                    <div id="reidThumbB" class="reid-thumb-empty">Potongan Mobil B</div>
+                    <div id="reidCapB" style="font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">-</div>
+                </div>
+            </div>
+            <button type="button" class="btn btn-secondary" id="btnMatchReid" style="width:100%; padding:8px 12px;">Cocokkan Re-ID</button>
             <div id="reidResult" style="color:var(--muted);">Pilih dua mobil untuk membandingkan embedding.</div>
         </div>
     </section>
@@ -504,6 +596,16 @@
     </div>
     <span id="progressPct" style="min-width:42px; text-align:right; color:var(--muted);">0%</span>
 </footer>
+
+<div id="snapshotModal" class="img-modal" role="dialog" aria-modal="true">
+    <div class="img-modal-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+            <strong id="snapshotModalTitle" style="font-size:13px;">Pratinjau Kendaraan</strong>
+            <button type="button" id="snapshotModalClose" class="btn btn-secondary" style="padding:4px 10px;">Tutup</button>
+        </div>
+        <img id="snapshotModalImg" src="" alt="Potongan Kendaraan">
+    </div>
+</div>
 
 <script>
     const rootEl = document.documentElement;
@@ -532,6 +634,8 @@
     const state = {
         selectedFile: null,
         confidence: 0.50,
+        maxVideoFps: 30,
+        detectFps: 30,
         currentJob: null,
         pollTimer: null,
     };
@@ -582,14 +686,35 @@
                 const div = document.createElement('div');
                 div.className = 'history-item';
                 div.innerHTML = `
-                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:170px;">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0;">
                         #${job.id} ${job.original_filename}
                     </span>
-                    <span style="color:${job.status === 'completed' ? 'var(--accent)' : (job.status === 'failed' ? 'var(--danger)' : 'var(--amber)')}; font-weight:700;">
+                    <span style="color:${job.status === 'completed' ? 'var(--accent)' : (job.status === 'failed' ? 'var(--danger)' : 'var(--amber)')}; font-weight:700; white-space:nowrap;">
                         ${job.total_vehicles} mbl
                     </span>
+                    <button type="button" class="history-del" title="Hapus riwayat" aria-label="Hapus riwayat">&times;</button>
                 `;
-                div.onclick = () => renderJob(job);
+                div.onclick = (e) => {
+                    if (e.target.closest('.history-del')) return;
+                    renderJob(job);
+                };
+                div.querySelector('.history-del').onclick = async (e) => {
+                    e.stopPropagation();
+                    if (!confirm(`Hapus riwayat #${job.id} (${job.original_filename})?`)) return;
+                    await fetch(`/api/v1/jobs/${job.id}`, { method: 'DELETE' });
+                    if (state.currentJob && state.currentJob.id === job.id) {
+                        state.currentJob = null;
+                        el('videoPreview').hidden = true;
+                        el('videoPreview').src = '';
+                        el('videoPreview').dataset.src = '';
+                        el('emptyVideo').hidden = false;
+                        el('carTagBody').innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--muted); padding:20px;">Belum ada data CarTag ID.</td></tr>';
+                        el('totalVehicles').textContent = '0';
+                        el('btnSaveJson').disabled = true;
+                        el('btnSaveCsv').disabled = true;
+                    }
+                    loadHistory();
+                };
                 list.appendChild(div);
             });
         } catch (e) {
@@ -611,6 +736,60 @@
     });
     el('confSlider').addEventListener('input', (e) => setConfidence(e.target.value));
 
+    el('detectFpsSlider').addEventListener('input', (e) => {
+        state.detectFps = parseInt(e.target.value, 10) || 1;
+        el('detectFpsLabel').textContent = state.detectFps;
+    });
+
+    function probeVideoFps(file) {
+        const probeVid = document.createElement('video');
+        probeVid.muted = true;
+        probeVid.playsInline = true;
+        const objUrl = URL.createObjectURL(file);
+        probeVid.src = objUrl;
+
+        const applyMaxFps = (fpsVal) => {
+            const clamped = Math.max(1, Math.min(120, Math.round(fpsVal)));
+            state.maxVideoFps = clamped;
+            state.detectFps = clamped;
+            el('detectFpsSlider').max = clamped;
+            el('detectFpsSlider').value = clamped;
+            el('detectFpsLabel').textContent = clamped;
+            el('maxFpsLabel').textContent = clamped;
+            URL.revokeObjectURL(objUrl);
+        };
+
+        if ('requestVideoFrameCallback' in probeVid) {
+            let count = 0;
+            let firstMediaTime = null;
+            const onFrame = (_now, meta) => {
+                if (firstMediaTime === null) {
+                    firstMediaTime = meta.mediaTime;
+                }
+                count += 1;
+                const elapsed = meta.mediaTime - firstMediaTime;
+                if (count >= 6 && elapsed > 0.05) {
+                    probeVid.pause();
+                    applyMaxFps((count - 1) / elapsed);
+                    return;
+                }
+                if (count < 15) {
+                    probeVid.requestVideoFrameCallback(onFrame);
+                } else {
+                    probeVid.pause();
+                    applyMaxFps(30);
+                }
+            };
+            probeVid.onloadeddata = () => {
+                probeVid.requestVideoFrameCallback(onFrame);
+                probeVid.play().catch(() => applyMaxFps(30));
+            };
+            probeVid.onerror = () => applyMaxFps(30);
+        } else {
+            applyMaxFps(30);
+        }
+    }
+
     el('btnPickFile').addEventListener('click', () => el('videoInput').click());
     el('videoInput').addEventListener('change', (e) => {
         const file = e.target.files[0];
@@ -619,6 +798,7 @@
         el('fileName').textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`;
         el('btnProcess').disabled = false;
         el('statusText').textContent = 'Status: Berkas siap diproses';
+        probeVideoFps(file);
     });
 
     el('btnProcess').addEventListener('click', async () => {
@@ -631,6 +811,7 @@
         const form = new FormData();
         form.append('video', state.selectedFile);
         form.append('confidence_threshold', state.confidence.toFixed(2));
+        form.append('detect_fps', String(state.detectFps));
 
         try {
             const res = await fetch('/api/v1/jobs', { method: 'POST', body: form });
@@ -728,14 +909,56 @@
                 `;
                 tbody.appendChild(tr);
 
-                const optA = new Option(`${t.cartag_code} (${t.plate_number})`, t.id);
-                const optB = new Option(`${t.cartag_code} (${t.plate_number})`, t.id);
+                const optA = new Option(`${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`, t.id);
+                const optB = new Option(`${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`, t.id);
                 selA.add(optA);
                 selB.add(optB);
             });
             if (tags.length > 1) selB.selectedIndex = 1;
         }
+        updateReidPreviews();
     }
+
+    function updateReidPreviews() {
+        const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
+        const map = new Map(tags.map((t) => [String(t.id), t]));
+        const renderThumb = (selectId, thumbId, capId, fallbackLabel) => {
+            const tag = map.get(String(el(selectId).value));
+            const container = el(thumbId);
+            const cap = el(capId);
+            if (!tag) {
+                container.outerHTML = `<div id="${thumbId}" class="reid-thumb-empty">${fallbackLabel}</div>`;
+                cap.textContent = '-';
+                return;
+            }
+            cap.textContent = `${tag.cartag_code} • ${tag.vehicle_type.toUpperCase()} • ${tag.plate_number}`;
+            if (tag.snapshot_url) {
+                container.outerHTML = `<img id="${thumbId}" src="${tag.snapshot_url}" alt="${tag.cartag_code}" title="Klik untuk perbesar">`;
+                el(thumbId).addEventListener('click', () => openSnapshotModal(tag));
+            } else {
+                container.outerHTML = `<div id="${thumbId}" class="reid-thumb-empty">Tanpa Gambar</div>`;
+            }
+        };
+        renderThumb('reidSelectA', 'reidThumbA', 'reidCapA', 'Potongan Mobil A');
+        renderThumb('reidSelectB', 'reidThumbB', 'reidCapB', 'Potongan Mobil B');
+    }
+
+    function openSnapshotModal(tag) {
+        el('snapshotModalTitle').textContent = `${tag.cartag_code} (${tag.track_id}) • ${tag.vehicle_type.toUpperCase()} • ${tag.plate_number}`;
+        el('snapshotModalImg').src = tag.snapshot_url;
+        el('snapshotModal').classList.add('open');
+    }
+
+    el('snapshotModalClose').addEventListener('click', () => el('snapshotModal').classList.remove('open'));
+    el('snapshotModal').addEventListener('click', (e) => {
+        if (e.target.id === 'snapshotModal') el('snapshotModal').classList.remove('open');
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') el('snapshotModal').classList.remove('open');
+    });
+
+    el('reidSelectA').addEventListener('change', updateReidPreviews);
+    el('reidSelectB').addEventListener('change', updateReidPreviews);
 
     el('btnSaveJson').addEventListener('click', () => {
         if (state.currentJob) window.open(state.currentJob.export_json_url, '_blank');
@@ -768,6 +991,7 @@
         if (prevA && [...selA.options].some((o) => o.value === prevA)) selA.value = prevA;
         if (prevB && [...selB.options].some((o) => o.value === prevB)) selB.value = prevB;
         else if (filtered.length > 1) selB.selectedIndex = 1;
+        updateReidPreviews();
     });
 
     el('btnMatchReid').addEventListener('click', async () => {

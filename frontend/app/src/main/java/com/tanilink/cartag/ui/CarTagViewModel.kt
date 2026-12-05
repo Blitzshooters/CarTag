@@ -1,6 +1,9 @@
 package com.tanilink.cartag.ui
 
 import android.app.Application
+import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -30,6 +33,8 @@ data class CarTagUiState(
     val selectedVideoUri: Uri? = null,
     val selectedVideoName: String = "Belum ada berkas MP4 dipilih",
     val confidenceThreshold: Float = 0.50f,
+    val maxVideoFps: Int = 30,
+    val detectFps: Int = 30,
     val isProcessing: Boolean = false,
     val isRefreshing: Boolean = false,
     val statusText: String = "Siap menerima rekaman video",
@@ -38,13 +43,20 @@ data class CarTagUiState(
     val cipherVersion: String = "SQLCipher",
     val currentJob: VideoJobDto? = null,
     val savedLocalJobs: List<VideoJobDto> = emptyList(),
-    val reidMatchText: String = "Pilih dua mobil untuk mencocokkan Re-ID embedding."
+    val reidMatchScore: Double? = null,
+    val reidMatchText: String = "Pilih dua mobil lalu klik Cocokkan."
 )
 
 class CarTagViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val prefs = application.getSharedPreferences("cartag_ui_prefs", Context.MODE_PRIVATE)
     private val dbHelper = CarTagEncryptedDbHelper(application.applicationContext)
-    private val _uiState = MutableStateFlow(CarTagUiState())
+    private val _uiState = MutableStateFlow(
+        CarTagUiState(
+            serverUrl = prefs.getString("server_url", "http://192.168.1.4:8000")
+                ?: "http://192.168.1.4:8000"
+        )
+    )
     val uiState: StateFlow<CarTagUiState> = _uiState.asStateFlow()
 
     private var pollJob: Job? = null
@@ -64,7 +76,10 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateServerUrl(url: String) {
-        _uiState.update { it.copy(serverUrl = url.trim()) }
+        val cleaned = url.trim().trimEnd('/')
+        if (cleaned.isEmpty()) return
+        prefs.edit().putString("server_url", cleaned).apply()
+        _uiState.update { it.copy(serverUrl = cleaned) }
         checkHealth()
     }
 
@@ -88,22 +103,22 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             isGpuOnline = gpuOk,
                             healthText = if (gpuOk) {
-                                "GPU: ${ai?.gpuName ?: "CUDA"} • PaddleOCR: ${ai?.ocrDevice}"
+                                "GPU Siap • PaddleOCR ${ai?.ocrDevice ?: "gpu:0"}"
                             } else {
-                                "MySQL: ${h.database} • AI GPU Offline"
+                                "MySQL OK • AI GPU Offline"
                             },
                             currentJob = refreshedJob ?: it.currentJob,
                             savedLocalJobs = localJobs,
                             statusText = "Diperbarui dari server & SQLite terenkripsi."
                         )
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     val localJobs = runCatching { dbHelper.getSavedJobs() }.getOrDefault(_uiState.value.savedLocalJobs)
                     _uiState.update {
                         it.copy(
                             isGpuOnline = false,
                             savedLocalJobs = localJobs,
-                            healthText = "Server tidak terjangkau (${e.localizedMessage ?: "offline"})",
+                            healthText = "Server Offline",
                             statusText = "Gagal refresh: server tidak terjangkau."
                         )
                     }
@@ -124,30 +139,32 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isGpuOnline = gpuOk,
                         healthText = if (gpuOk) {
-                            "GPU: ${ai?.gpuName ?: "CUDA"} • PaddleOCR: ${ai?.ocrDevice}"
+                            "GPU Siap • PaddleOCR ${ai?.ocrDevice ?: "gpu:0"}"
                         } else {
-                            "MySQL: ${h.database} • AI GPU Offline"
+                            "MySQL OK • AI GPU Offline"
                         }
                     )
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         isGpuOnline = false,
-                        healthText = "Server tidak terjangkau (${e.localizedMessage ?: "offline"})"
+                        healthText = "Server Offline"
                     )
                 }
             }
         }
     }
 
-    fun onVideoSelected(uri: Uri) {
+    fun onVideoSelected(uri: Uri, customName: String? = null) {
         val ctx = getApplication<Application>()
-        var name = "video_uji.mp4"
-        ctx.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                name = cursor.getString(idx) ?: name
+        var name = customName ?: "video_uji.mp4"
+        if (customName == null) {
+            ctx.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    name = cursor.getString(idx) ?: name
+                }
             }
         }
         _uiState.update {
@@ -157,10 +174,44 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                 statusText = "Berkas siap diproses: $name"
             )
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            val probedFps = probeVideoFps(ctx, uri)
+            _uiState.update {
+                it.copy(
+                    maxVideoFps = probedFps,
+                    detectFps = probedFps
+                )
+            }
+        }
+    }
+
+    private fun probeVideoFps(ctx: Application, uri: Uri): Int {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(ctx, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("video/") && fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    val fps = fmt.getInteger(MediaFormat.KEY_FRAME_RATE)
+                    return fps.coerceIn(1, 120)
+                }
+            }
+            30
+        } catch (_: Exception) {
+            30
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     fun setConfidence(value: Float) {
         _uiState.update { it.copy(confidenceThreshold = value) }
+    }
+
+    fun setDetectFps(fps: Int) {
+        val maxFps = _uiState.value.maxVideoFps
+        _uiState.update { it.copy(detectFps = fps.coerceIn(1, maxFps)) }
     }
 
     fun processSelectedVideo() {
@@ -189,8 +240,10 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                 val part = MultipartBody.Part.createFormData("video", _uiState.value.selectedVideoName, body)
                 val confPart = String.format("%.2f", _uiState.value.confidenceThreshold)
                     .toRequestBody("text/plain".toMediaType())
+                val detectFpsPart = _uiState.value.detectFps.toString()
+                    .toRequestBody("text/plain".toMediaType())
 
-                val resp = withContext(Dispatchers.IO) { api.uploadVideo(part, confPart) }
+                val resp = withContext(Dispatchers.IO) { api.uploadVideo(part, confPart, detectFpsPart) }
                 tempFile.delete()
 
                 _uiState.update {
@@ -270,12 +323,39 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun deleteLocalJob(job: VideoJobDto) {
+        viewModelScope.launch(Dispatchers.IO) {
+            dbHelper.deleteJob(job.id)
+            runCatching {
+                CarTagApiClient.create(_uiState.value.serverUrl).deleteJob(job.id)
+            }
+            val updated = dbHelper.getSavedJobs()
+            _uiState.update { state ->
+                val clearedCurrent = if (state.currentJob?.id == job.id) null else state.currentJob
+                state.copy(
+                    savedLocalJobs = updated,
+                    currentJob = clearedCurrent,
+                    statusText = "Riwayat ${job.originalFilename} dihapus."
+                )
+            }
+        }
+    }
+
+    fun clearReidMatch() {
+        _uiState.update { it.copy(reidMatchScore = null) }
+    }
+
     fun matchReid(a: CarTagDto, b: CarTagDto) {
         val embA = a.reidEmbedding ?: emptyList()
         val embB = b.reidEmbedding ?: emptyList()
         val n = minOf(embA.size, embB.size)
         if (n == 0) {
-            _uiState.update { it.copy(reidMatchText = "Embedding tidak tersedia.") }
+            _uiState.update {
+                it.copy(
+                    reidMatchScore = null,
+                    reidMatchText = "Embedding tidak tersedia."
+                )
+            }
             return
         }
         var dot = 0.0
@@ -291,6 +371,7 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
         val same = sim >= 0.80
         _uiState.update {
             it.copy(
+                reidMatchScore = sim,
                 reidMatchText = "${a.cartagCode} vs ${b.cartagCode}: Cosine = ${"%.4f".format(sim)} (${if (same) "Mobil Sama" else "Mobil Berbeda"})"
             )
         }
