@@ -486,6 +486,7 @@
 
         <div class="reid-box">
             <div style="font-weight:700; color:var(--info);">Pencocokan Re-ID Embedding (Cosine Similarity)</div>
+            <input type="search" id="reidSearch" placeholder="Cari ID (CT-0001), nopol, atau tipe mobil..." style="background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:12px;">
             <div class="reid-row">
                 <select id="reidSelectA"><option value="">Mobil A</option></select>
                 <select id="reidSelectB"><option value="">Mobil B</option></select>
@@ -741,6 +742,32 @@
     });
     el('btnSaveCsv').addEventListener('click', () => {
         if (state.currentJob) window.open(state.currentJob.export_csv_url, '_blank');
+    });
+
+    el('reidSearch').addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
+        const selA = el('reidSelectA');
+        const selB = el('reidSelectB');
+        const prevA = selA.value;
+        const prevB = selB.value;
+        const filtered = tags.filter((t) =>
+            !q ||
+            t.cartag_code.toLowerCase().includes(q) ||
+            t.plate_number.toLowerCase().includes(q) ||
+            t.vehicle_type.toLowerCase().includes(q) ||
+            t.track_id.toLowerCase().includes(q)
+        );
+        selA.innerHTML = '';
+        selB.innerHTML = '';
+        filtered.forEach((t) => {
+            const label = `${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`;
+            selA.add(new Option(label, t.id));
+            selB.add(new Option(label, t.id));
+        });
+        if (prevA && [...selA.options].some((o) => o.value === prevA)) selA.value = prevA;
+        if (prevB && [...selB.options].some((o) => o.value === prevB)) selB.value = prevB;
+        else if (filtered.length > 1) selB.selectedIndex = 1;
     });
 
     el('btnMatchReid').addEventListener('click', async () => {

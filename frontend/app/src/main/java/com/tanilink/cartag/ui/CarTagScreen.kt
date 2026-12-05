@@ -1,41 +1,57 @@
 package com.tanilink.cartag.ui
 
+import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -46,6 +62,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tanilink.cartag.data.remote.CarTagDto
 import com.tanilink.cartag.data.remote.VideoJobDto
+import kotlin.math.sqrt
 
 private enum class NavTab(val label: String) {
     DETECT("Deteksi"),
@@ -63,6 +80,44 @@ fun CarTagApp(
     val state by vm.uiState.collectAsState()
     var currentTab by remember { mutableStateOf(NavTab.DETECT) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var fullscreenVideoUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var isFullscreenLandscape by rememberSaveable { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val view = LocalView.current
+
+    fun exitFullscreen() {
+        fullscreenVideoUrl = null
+        isFullscreenLandscape = false
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    // Track seen counts so badges disappear once the user opens that tab
+    var seenResultsJobId by remember { mutableLongStateOf(-1L) }
+    var seenResultsCount by remember { mutableIntStateOf(0) }
+    var seenHistoryCount by remember { mutableIntStateOf(0) }
+
+    val activeJobId = state.currentJob?.id ?: -1L
+    val activeVehicles = state.currentJob?.totalVehicles ?: 0
+    val historyCount = state.savedLocalJobs.size
+
+    LaunchedEffect(currentTab, activeJobId, activeVehicles, historyCount) {
+        if (currentTab == NavTab.RESULTS) {
+            seenResultsJobId = activeJobId
+            seenResultsCount = activeVehicles
+        }
+        if (currentTab == NavTab.HISTORY) {
+            seenHistoryCount = historyCount
+        }
+    }
+
+    val showResultsBadge = currentTab != NavTab.RESULTS &&
+        activeVehicles > 0 &&
+        (activeJobId != seenResultsJobId || activeVehicles != seenResultsCount)
+
+    val showHistoryBadge = currentTab != NavTab.HISTORY &&
+        historyCount > seenHistoryCount
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -120,7 +175,6 @@ fun CarTagApp(
         },
         bottomBar = {
             Column {
-                // Compact status & progress strip above Bottom Navigation
                 Surface(color = colors.surfaceVariant, tonalElevation = 2.dp) {
                     Column(
                         modifier = Modifier
@@ -164,8 +218,9 @@ fun CarTagApp(
                         icon = {
                             BadgedBox(
                                 badge = {
-                                    val count = state.currentJob?.totalVehicles ?: 0
-                                    if (count > 0) Badge { Text("$count") }
+                                    if (showResultsBadge) {
+                                        Badge { Text("$activeVehicles") }
+                                    }
                                 }
                             ) {
                                 Icon(Icons.Default.DirectionsCar, contentDescription = null)
@@ -179,8 +234,9 @@ fun CarTagApp(
                         icon = {
                             BadgedBox(
                                 badge = {
-                                    if (state.savedLocalJobs.isNotEmpty()) {
-                                        Badge { Text("${state.savedLocalJobs.size}") }
+                                    if (showHistoryBadge) {
+                                        val diff = historyCount - seenHistoryCount
+                                        Badge { Text("$diff") }
                                     }
                                 }
                             ) {
@@ -203,6 +259,8 @@ fun CarTagApp(
             when (currentTab) {
                 NavTab.DETECT -> DetectAndPreviewScreen(
                     state = state,
+                    isFullscreenActive = fullscreenVideoUrl != null,
+                    onOpenFullscreen = { url -> fullscreenVideoUrl = url },
                     onPickFile = { videoPicker.launch("video/*") },
                     onConfidenceChange = vm::setConfidence,
                     onProcess = vm::processSelectedVideo
@@ -224,6 +282,41 @@ fun CarTagApp(
                 )
             }
         }
+    }
+
+    if (fullscreenVideoUrl != null) {
+        BackHandler { exitFullscreen() }
+        DisposableEffect(view, fullscreenVideoUrl) {
+            val window = activity?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose {
+                val w = activity?.window
+                if (w != null) {
+                    WindowCompat.getInsetsController(w, view)
+                        .show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        FullscreenVideoOverlay(
+            videoUrl = fullscreenVideoUrl!!,
+            isLandscape = isFullscreenLandscape,
+            onToggleOrientation = {
+                val next = !isFullscreenLandscape
+                isFullscreenLandscape = next
+                activity?.requestedOrientation = if (next) {
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+            },
+            onExit = { exitFullscreen() }
+        )
     }
 
     if (showServerDialog) {
@@ -255,6 +348,8 @@ fun CarTagApp(
 @Composable
 private fun DetectAndPreviewScreen(
     state: CarTagUiState,
+    isFullscreenActive: Boolean,
+    onOpenFullscreen: (String) -> Unit,
     onPickFile: () -> Unit,
     onConfidenceChange: (Float) -> Unit,
     onProcess: () -> Unit
@@ -332,7 +427,19 @@ private fun DetectAndPreviewScreen(
                     resolveVideoUrl(job?.videoUrl, state.serverUrl)
                 }
                 if (resolvedUrl != null) {
-                    AnnotatedVideoPlayer(videoUrl = resolvedUrl)
+                    if (!isFullscreenActive) {
+                        AnnotatedVideoPlayer(
+                            videoUrl = resolvedUrl,
+                            onOpenFullscreen = { onOpenFullscreen(resolvedUrl) }
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp)
+                                .background(Color.Black, RoundedCornerShape(10.dp))
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Resolusi: ${job?.resolution ?: "-"} • FPS Video: ${job?.fpsInput ?: "-"}",
@@ -361,6 +468,7 @@ private fun DetectAndPreviewScreen(
     }
 }
 
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ResultsAndReidScreen(
     state: CarTagUiState,
@@ -371,8 +479,15 @@ private fun ResultsAndReidScreen(
     val colors = MaterialTheme.colorScheme
     val tags = job?.carTags ?: emptyList()
 
-    var idxA by remember(tags) { mutableIntStateOf(0) }
-    var idxB by remember(tags) { mutableIntStateOf(if (tags.size > 1) 1 else 0) }
+    var selectedA by remember(tags) { mutableStateOf(tags.firstOrNull()) }
+    var selectedB by remember(tags) { mutableStateOf(tags.getOrNull(1) ?: tags.firstOrNull()) }
+    var pickerTarget by remember { mutableStateOf<String?>(null) } // "A" or "B"
+
+    val similarityScore = remember(selectedA, selectedB) {
+        val a = selectedA
+        val b = selectedB
+        if (a != null && b != null) computeCosine(a, b) else null
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -406,34 +521,94 @@ private fun ResultsAndReidScreen(
         if (tags.size >= 2) {
             item {
                 SectionCard(title = "PENCOCOKAN RE-ID EMBEDDING") {
+                    Text(
+                        "Pilih dua CarTag ID (mendukung pencarian ratusan–ribuan ID):",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedButton(
-                            onClick = { idxA = (idxA + 1) % tags.size },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(tags[idxA].cartagCode, maxLines = 1)
-                        }
-                        Icon(Icons.Default.CompareArrows, contentDescription = null, tint = colors.secondary)
-                        OutlinedButton(
-                            onClick = { idxB = (idxB + 1) % tags.size },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(tags[idxB].cartagCode, maxLines = 1)
-                        }
+                        ReidSelectorCard(
+                            label = "Mobil A",
+                            tag = selectedA,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pickerTarget = "A" }
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Filled.CompareArrows,
+                            contentDescription = null,
+                            tint = colors.secondary
+                        )
+                        ReidSelectorCard(
+                            label = "Mobil B",
+                            tag = selectedB,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pickerTarget = "B" }
+                        )
                     }
-                    Spacer(Modifier.height(8.dp))
+
+                    Spacer(Modifier.height(10.dp))
                     Button(
-                        onClick = { onMatchReid(tags[idxA], tags[idxB]) },
+                        onClick = {
+                            val a = selectedA
+                            val b = selectedB
+                            if (a != null && b != null) onMatchReid(a, b)
+                        },
+                        enabled = selectedA != null && selectedB != null,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Cocokkan (${tags[idxA].cartagCode} vs ${tags[idxB].cartagCode})")
+                        Text("Hitung & Cocokkan Re-ID")
                     }
-                    Spacer(Modifier.height(6.dp))
-                    Text(state.reidMatchText, color = colors.secondary, fontSize = 12.sp)
+
+                    if (similarityScore != null) {
+                        val isSame = similarityScore >= 0.80
+                        val barColor = if (isSame) colors.primary else colors.tertiary
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
+                                .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Cosine: ${"%.4f".format(similarityScore)}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = barColor
+                                )
+                                AssistChip(
+                                    onClick = {},
+                                    label = {
+                                        Text(
+                                            if (isSame) "Mobil Sama (≥0.80)" else "Mobil Berbeda",
+                                            fontSize = 11.sp,
+                                            color = barColor
+                                        )
+                                    }
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { similarityScore.toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = barColor,
+                                trackColor = colors.outlineVariant
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -442,15 +617,169 @@ private fun ResultsAndReidScreen(
             SectionCard(title = "TABEL CARTAG ID (${tags.size} MOBIL)") {
                 if (tags.isEmpty()) {
                     Text("Belum ada mobil terdeteksi.", color = colors.onSurfaceVariant, fontSize = 12.sp)
-                } else {
-                    tags.forEach { tag ->
+                }
+            }
+        }
+
+        items(tags, key = { "${it.id}_${it.cartagCode}" }) { tag ->
+            CarTagRow(tag)
+        }
+    }
+
+    if (pickerTarget != null) {
+        ReidSearchBottomSheet(
+            title = if (pickerTarget == "A") "Pilih Mobil A" else "Pilih Mobil B",
+            tags = tags,
+            onSelect = { chosen ->
+                if (pickerTarget == "A") selectedA = chosen else selectedB = chosen
+                pickerTarget = null
+            },
+            onDismiss = { pickerTarget = null }
+        )
+    }
+}
+
+@Composable
+private fun ReidSelectorCard(
+    label: String,
+    tag: CarTagDto?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier
+            .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
+            .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(10.dp)
+    ) {
+        Text(label, fontSize = 10.sp, color = colors.secondary, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            tag?.cartagCode ?: "Pilih...",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            color = colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            if (tag != null) "${tag.vehicleType.uppercase()} • ${tag.plateNumber}" else "Ketuk untuk cari",
+            fontSize = 11.sp,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReidSearchBottomSheet(
+    title: String,
+    tags: List<CarTagDto>,
+    onSelect: (CarTagDto) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    var query by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf("SEMUA") }
+
+    val availableTypes = remember(tags) {
+        listOf("SEMUA") + tags.map { it.vehicleType.uppercase() }.distinct().sorted()
+    }
+
+    val filtered = remember(tags, query, selectedType) {
+        val q = query.trim().lowercase()
+        tags.filter { t ->
+            val typeOk = selectedType == "SEMUA" || t.vehicleType.equals(selectedType, ignoreCase = true)
+            val queryOk = q.isEmpty() ||
+                t.cartagCode.lowercase().contains(q) ||
+                t.trackId.lowercase().contains(q) ||
+                t.plateNumber.lowercase().contains(q) ||
+                t.vehicleType.lowercase().contains(q)
+            typeOk && queryOk
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.80f)
+                .padding(horizontal = 16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+                Text("${filtered.size} / ${tags.size} ID", fontSize = 12.sp, color = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Hapus")
+                        }
+                    }
+                },
+                placeholder = { Text("Cari CT-0001, nopol (B 1234), track T1, atau tipe...") },
+                singleLine = true
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                availableTypes.forEach { t ->
+                    FilterChip(
+                        selected = selectedType == t,
+                        onClick = { selectedType = t },
+                        label = { Text(t, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(filtered, key = { "${it.id}_${it.cartagCode}" }) { tag ->
+                    Box(modifier = Modifier.clickable { onSelect(tag) }) {
                         CarTagRow(tag)
-                        Spacer(Modifier.height(8.dp))
                     }
                 }
             }
         }
     }
+}
+
+private fun computeCosine(a: CarTagDto, b: CarTagDto): Double {
+    val embA = a.reidEmbedding ?: emptyList()
+    val embB = b.reidEmbedding ?: emptyList()
+    val n = minOf(embA.size, embB.size)
+    if (n == 0) return 0.0
+    var dot = 0.0
+    var normA = 0.0
+    var normB = 0.0
+    for (i in 0 until n) {
+        dot += embA[i] * embB[i]
+        normA += embA[i] * embA[i]
+        normB += embB[i] * embB[i]
+    }
+    val denom = sqrt(normA) * sqrt(normB)
+    return if (denom > 1e-8) dot / denom else 0.0
 }
 
 @Composable
@@ -540,7 +869,10 @@ private fun resolveVideoUrl(rawUrl: String?, serverUrl: String): String? {
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun AnnotatedVideoPlayer(videoUrl: String) {
+private fun AnnotatedVideoPlayer(
+    videoUrl: String,
+    onOpenFullscreen: () -> Unit
+) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     var playbackError by remember(videoUrl) { mutableStateOf<String?>(null) }
@@ -562,6 +894,78 @@ private fun AnnotatedVideoPlayer(videoUrl: String) {
     }
 
     Column {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.Black)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        player = exoPlayer
+                        useController = true
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                    }
+                },
+                update = { view ->
+                    if (view.player !== exoPlayer) view.player = exoPlayer
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            ) {
+                IconButton(
+                    onClick = onOpenFullscreen,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Fullscreen,
+                        contentDescription = "Layar Penuh",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+        if (playbackError != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(playbackError!!, color = colors.error, fontSize = 11.sp)
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun FullscreenVideoOverlay(
+    videoUrl: String,
+    isLandscape: Boolean,
+    onToggleOrientation: () -> Unit,
+    onExit: () -> Unit
+) {
+    val context = LocalContext.current
+    val exoPlayer = remember(videoUrl) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(videoUrl))
+            playWhenReady = true
+            prepare()
+        }
+    }
+    DisposableEffect(exoPlayer) {
+        onDispose { exoPlayer.release() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -572,18 +976,26 @@ private fun AnnotatedVideoPlayer(videoUrl: String) {
                 }
             },
             update = { view ->
-                if (view.player !== exoPlayer) {
-                    view.player = exoPlayer
-                }
+                if (view.player !== exoPlayer) view.player = exoPlayer
             },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(220.dp)
-                .background(Color.Black, RoundedCornerShape(10.dp))
+            modifier = Modifier.fillMaxSize()
         )
-        if (playbackError != null) {
-            Spacer(Modifier.height(6.dp))
-            Text(playbackError!!, color = colors.error, fontSize = 11.sp)
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(12.dp)
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            TextButton(onClick = onToggleOrientation) {
+                Icon(Icons.Default.ScreenRotation, contentDescription = null, tint = Color.White)
+                Spacer(Modifier.width(4.dp))
+                Text(if (isLandscape) "Portrait" else "Landscape", color = Color.White, fontSize = 12.sp)
+            }
+            IconButton(onClick = onExit) {
+                Icon(Icons.Default.FullscreenExit, contentDescription = "Keluar Fullscreen", tint = Color.White)
+            }
         }
     }
 }
