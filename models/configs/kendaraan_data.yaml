@@ -1,0 +1,8 @@
+# YOLO26 Kendaraan Dataset (5 kelas tipe mobil)
+path: C:/Zam Zam/Pelajaran/Semester 7/TA/Pemodelan yolo26/Dataset/Kendaraan_YOLO
+train: train/images
+val: val/images
+test: test/images
+
+nc: 5
+names: ['mpv', 'suv', 'sedan', 'hatchback', 'sports']

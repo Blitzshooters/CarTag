@@ -1,0 +1,9 @@
+# YOLO26 Plat Nomor Dataset (Indonesia)
+# Source: Roboflow license-plate-indonesia v2
+path: C:/Zam Zam/Pelajaran/Semester 7/TA/Pemodelan yolo26/Dataset/Plat
+train: train/images
+val: valid/images
+test: test/images
+
+nc: 1
+names: ['plate']

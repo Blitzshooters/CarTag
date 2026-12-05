@@ -1,0 +1,39 @@
+# Python / AI Service
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+.venv/
+venv/
+
+# Laravel Backend
+backend/vendor/
+backend/node_modules/
+backend/.env
+backend/.phpunit.result.cache
+backend/database/database.sqlite
+backend/storage/*.key
+backend/storage/app/private/cartag/
+backend/storage/app/public/
+backend/storage/framework/cache/data/
+backend/storage/framework/sessions/
+backend/storage/framework/views/
+backend/storage/logs/*.log
+backend/bootstrap/cache/*.php
+
+# Android Frontend
+frontend/.gradle/
+frontend/.idea/
+frontend/local.properties
+frontend/build/
+frontend/app/build/
+frontend/captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# OS / IDE
+.DS_Store
+Thumbs.db

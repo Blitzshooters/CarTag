@@ -1,0 +1,333 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\CarTag;
+use App\Models\VideoJob;
+use App\Services\AiPipelineService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class CarTagController extends Controller
+{
+    public function __construct(private readonly AiPipelineService $aiService)
+    {
+    }
+
+    public function health(): JsonResponse
+    {
+        $ai = $this->aiService->health();
+        $dbOk = true;
+        try {
+            DB::connection()->getPdo();
+        } catch (\Throwable) {
+            $dbOk = false;
+        }
+
+        return response()->json([
+            'backend' => 'ok',
+            'database' => $dbOk ? 'mysql_connected' : 'error',
+            'ai_service' => $ai,
+        ]);
+    }
+
+    public function index(): JsonResponse
+    {
+        $jobs = VideoJob::with('carTags')
+            ->orderByDesc('id')
+            ->limit(25)
+            ->get()
+            ->map(fn (VideoJob $job) => $this->formatJob($job));
+
+        return response()->json(['jobs' => $jobs]);
+    }
+
+    public function store(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'video' => ['required', 'file', 'mimes:mp4,mov,avi,mkv', 'max:512000'],
+            'confidence_threshold' => ['nullable', 'numeric', 'min:0.05', 'max:0.95'],
+        ]);
+
+        $file = $request->file('video');
+        $threshold = (float) ($validated['confidence_threshold'] ?? 0.50);
+
+        $storedRelative = $file->store('cartag/uploads', 'local');
+        $absInput = Storage::disk('local')->path($storedRelative);
+
+        $job = VideoJob::create([
+            'original_filename' => $file->getClientOriginalName(),
+            'stored_path' => $storedRelative,
+            'status' => 'processing',
+            'confidence_threshold' => $threshold,
+        ]);
+
+        $annotatedRelative = "cartag/outputs/job_{$job->id}_annotated.mp4";
+        $absOutput = Storage::disk('local')->path($annotatedRelative);
+        $snapshotsDir = Storage::disk('local')->path("cartag/snapshots/job_{$job->id}");
+
+        $job->update(['annotated_video_path' => $annotatedRelative]);
+
+        $callbackUrl = "http://127.0.0.1:8000/api/v1/jobs/{$job->id}/callback";
+
+        try {
+            $this->aiService->submitJob(
+                jobId: $job->id,
+                videoPath: $absInput,
+                outputVideoPath: $absOutput,
+                snapshotsDir: $snapshotsDir,
+                confidenceThreshold: $threshold,
+                callbackUrl: $callbackUrl,
+            );
+        } catch (\Throwable $e) {
+            $job->update([
+                'status' => 'failed',
+                'error_message' => 'Gagal menghubungi AI GPU Service (YOLO26 + PaddleOCR): '.$e->getMessage(),
+            ]);
+
+            return response()->json([
+                'message' => $job->error_message,
+                'job' => $this->formatJob($job->fresh('carTags')),
+            ], 503);
+        }
+
+        return response()->json([
+            'message' => 'Video berhasil diunggah dan sedang diproses pada GPU.',
+            'job' => $this->formatJob($job->fresh('carTags')),
+        ], 201);
+    }
+
+    public function show(VideoJob $job): JsonResponse
+    {
+        // If still processing, sync live progress from AI service
+        if ($job->status === 'processing') {
+            $live = $this->aiService->getJobStatus($job->id);
+            if ($live !== null) {
+                $this->applyAiPayload($job, $live);
+                $job->refresh();
+            }
+        }
+
+        $job->load('carTags');
+
+        return response()->json(['job' => $this->formatJob($job)]);
+    }
+
+    public function callback(Request $request, VideoJob $job): JsonResponse
+    {
+        $payload = $request->all();
+        $this->applyAiPayload($job, $payload);
+
+        return response()->json(['ok' => true]);
+    }
+
+    public function streamVideo(Request $request, VideoJob $job): BinaryFileResponse|JsonResponse
+    {
+        $relative = $job->annotated_video_path ?: $job->stored_path;
+        if (! $relative || ! Storage::disk('local')->exists($relative)) {
+            return response()->json(['message' => 'Berkas video belum tersedia.'], 404);
+        }
+
+        $path = Storage::disk('local')->path($relative);
+
+        return response()->file($path, [
+            'Content-Type' => 'video/mp4',
+            'Accept-Ranges' => 'bytes',
+        ]);
+    }
+
+    public function snapshot(CarTag $carTag): BinaryFileResponse|JsonResponse
+    {
+        if (! $carTag->snapshot_path || ! file_exists($carTag->snapshot_path)) {
+            return response()->json(['message' => 'Snapshot tidak ditemukan.'], 404);
+        }
+
+        return response()->file($carTag->snapshot_path, ['Content-Type' => 'image/jpeg']);
+    }
+
+    public function export(Request $request, VideoJob $job): StreamedResponse|JsonResponse
+    {
+        $job->load('carTags');
+        $format = strtolower((string) $request->query('format', 'json'));
+
+        if ($format === 'csv') {
+            $filename = "cartag_job_{$job->id}.csv";
+            return response()->streamDownload(function () use ($job) {
+                $out = fopen('php://output', 'w');
+                fputcsv($out, [
+                    'CarTag_ID',
+                    'Track_ID',
+                    'Tipe_Mobil',
+                    'Confidence_Tipe',
+                    'Nomor_Polisi',
+                    'Confidence_Plat',
+                    'Frame_Awal',
+                    'Frame_Akhir',
+                ]);
+                foreach ($job->carTags as $tag) {
+                    fputcsv($out, [
+                        $tag->cartag_code,
+                        $tag->track_id,
+                        strtoupper($tag->vehicle_type),
+                        $tag->vehicle_type_confidence,
+                        $tag->plate_number,
+                        $tag->plate_confidence,
+                        $tag->first_frame,
+                        $tag->last_frame,
+                    ]);
+                }
+                fclose($out);
+            }, $filename, ['Content-Type' => 'text/csv; charset=UTF-8']);
+        }
+
+        return response()->json($this->formatJob($job), 200, [
+            'Content-Disposition' => "attachment; filename=\"cartag_job_{$job->id}.json\"",
+        ]);
+    }
+
+    public function matchEmbeddings(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'car_tag_a_id' => ['required', 'integer', 'exists:car_tags,id'],
+            'car_tag_b_id' => ['required', 'integer', 'exists:car_tags,id'],
+            'threshold' => ['nullable', 'numeric', 'min:0.1', 'max:0.99'],
+        ]);
+
+        $tagA = CarTag::findOrFail($validated['car_tag_a_id']);
+        $tagB = CarTag::findOrFail($validated['car_tag_b_id']);
+        $threshold = (float) ($validated['threshold'] ?? 0.80);
+
+        $sim = CarTag::cosineSimilarity(
+            $tagA->reid_embedding ?? [],
+            $tagB->reid_embedding ?? [],
+        );
+
+        return response()->json([
+            'car_tag_a' => $tagA->cartag_code,
+            'car_tag_b' => $tagB->cartag_code,
+            'cosine_similarity' => $sim,
+            'threshold' => $threshold,
+            'is_same_vehicle' => $sim >= $threshold,
+        ]);
+    }
+
+    public function destroy(VideoJob $job): JsonResponse
+    {
+        if ($job->stored_path) {
+            Storage::disk('local')->delete($job->stored_path);
+        }
+        if ($job->annotated_video_path) {
+            Storage::disk('local')->delete($job->annotated_video_path);
+        }
+        $job->delete();
+
+        return response()->json(['deleted' => true]);
+    }
+
+    private function applyAiPayload(VideoJob $job, array $payload): void
+    {
+        $status = (string) ($payload['status'] ?? $job->status);
+
+        if ($status === 'failed') {
+            $job->update([
+                'status' => 'failed',
+                'error_message' => (string) ($payload['error_message'] ?? 'Pipeline gagal dijalankan.'),
+            ]);
+            return;
+        }
+
+        if ($status === 'processing') {
+            $job->update([
+                'processed_frames' => (int) ($payload['processed_frames'] ?? $job->processed_frames),
+                'total_frames' => (int) ($payload['total_frames'] ?? $job->total_frames),
+                'fps_processing' => (float) ($payload['fps_processing'] ?? $job->fps_processing),
+                'total_vehicles' => (int) ($payload['total_vehicles'] ?? $job->total_vehicles),
+            ]);
+            return;
+        }
+
+        if ($status === 'completed') {
+            DB::transaction(function () use ($job, $payload) {
+                $meta = $payload['meta'] ?? [];
+                $job->update([
+                    'status' => 'completed',
+                    'resolution' => $meta['resolution'] ?? null,
+                    'fps_input' => $meta['fps_input'] ?? null,
+                    'duration_seconds' => $meta['duration_seconds'] ?? null,
+                    'total_frames' => (int) ($meta['total_frames'] ?? $payload['processed_frames'] ?? 0),
+                    'processed_frames' => (int) ($payload['processed_frames'] ?? 0),
+                    'fps_processing' => (float) ($payload['fps_processing'] ?? 0),
+                    'avg_latency_ms' => (float) ($payload['avg_latency_ms'] ?? 0),
+                    'stage_latencies' => $payload['stage_latencies'] ?? null,
+                    'total_vehicles' => (int) ($payload['total_vehicles'] ?? 0),
+                    'gpu_device' => $payload['gpu_device'] ?? null,
+                    'ocr_device' => $payload['ocr_device'] ?? null,
+                    'error_message' => null,
+                ]);
+
+                $job->carTags()->delete();
+                foreach ($payload['car_tags'] ?? [] as $item) {
+                    $job->carTags()->create([
+                        'cartag_code' => $item['cartag_code'],
+                        'track_id' => $item['track_id'],
+                        'vehicle_type' => $item['vehicle_type'] ?? 'unknown',
+                        'vehicle_type_confidence' => $item['vehicle_type_confidence'] ?? 0,
+                        'plate_number' => $item['plate_number'] ?? 'Tidak Terbaca',
+                        'plate_confidence' => $item['plate_confidence'] ?? 0,
+                        'reid_embedding' => $item['reid_embedding'] ?? [],
+                        'first_frame' => $item['first_frame'] ?? 0,
+                        'last_frame' => $item['last_frame'] ?? 0,
+                        'bbox' => $item['bbox'] ?? [],
+                        'snapshot_path' => $item['snapshot_path'] ?? null,
+                    ]);
+                }
+            });
+        }
+    }
+
+    private function formatJob(VideoJob $job): array
+    {
+        return [
+            'id' => $job->id,
+            'original_filename' => $job->original_filename,
+            'status' => $job->status,
+            'confidence_threshold' => $job->confidence_threshold,
+            'resolution' => $job->resolution,
+            'fps_input' => $job->fps_input,
+            'duration_seconds' => $job->duration_seconds,
+            'total_frames' => $job->total_frames,
+            'processed_frames' => $job->processed_frames,
+            'fps_processing' => $job->fps_processing,
+            'avg_latency_ms' => $job->avg_latency_ms,
+            'stage_latencies' => $job->stage_latencies,
+            'total_vehicles' => $job->total_vehicles,
+            'gpu_device' => $job->gpu_device,
+            'ocr_device' => $job->ocr_device,
+            'error_message' => $job->error_message,
+            'video_url' => $job->status === 'completed' ? url("/api/v1/jobs/{$job->id}/video") : null,
+            'export_json_url' => url("/api/v1/jobs/{$job->id}/export?format=json"),
+            'export_csv_url' => url("/api/v1/jobs/{$job->id}/export?format=csv"),
+            'created_at' => $job->created_at?->toIso8601String(),
+            'car_tags' => $job->carTags->map(fn (CarTag $tag) => [
+                'id' => $tag->id,
+                'cartag_code' => $tag->cartag_code,
+                'track_id' => $tag->track_id,
+                'vehicle_type' => $tag->vehicle_type,
+                'vehicle_type_confidence' => $tag->vehicle_type_confidence,
+                'plate_number' => $tag->plate_number,
+                'plate_confidence' => $tag->plate_confidence,
+                'reid_embedding' => $tag->reid_embedding,
+                'first_frame' => $tag->first_frame,
+                'last_frame' => $tag->last_frame,
+                'bbox' => $tag->bbox,
+                'snapshot_url' => $tag->snapshot_path ? url("/api/v1/cartags/{$tag->id}/snapshot") : null,
+            ])->values(),
+        ];
+    }
+}
+

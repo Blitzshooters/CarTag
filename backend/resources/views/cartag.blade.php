@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CarTag ID — Pengenalan Mobil Otomatis (YOLO26 + PaddleOCR GPU)</title>
+    <link rel="icon" type="image/svg+xml" href="/cartag.svg">
+    <style>
+        :root {
+            color-scheme: light;
+            --bg: #f1f5f9;
+            --panel: #ffffff;
+            --panel-alt: #f8fafc;
+            --border: #e2e8f0;
+            --text: #0f172a;
+            --muted: #475569;
+            --accent: #059669;
+            --accent-hover: #047857;
+            --accent-ink: #ffffff;
+            --amber: #b45309;
+            --amber-bg: rgba(245, 158, 11, 0.14);
+            --amber-border: rgba(217, 119, 6, 0.35);
+            --danger: #dc2626;
+            --info: #0284c7;
+            --info-bg: rgba(2, 132, 199, 0.10);
+            --plate-bg: #0f172a;
+            --plate-text: #fbbf24;
+            --video-bg: #f8fafc;
+            --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+        [data-theme="dark"] {
+            color-scheme: dark;
+            --bg: #0b1120;
+            --panel: #111827;
+            --panel-alt: #1e293b;
+            --border: #263244;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --accent: #10b981;
+            --accent-hover: #059669;
+            --accent-ink: #052e16;
+            --amber: #f59e0b;
+            --amber-bg: rgba(245, 158, 11, 0.15);
+            --amber-border: rgba(245, 158, 11, 0.40);
+            --danger: #ef4444;
+            --info: #38bdf8;
+            --info-bg: rgba(56, 189, 248, 0.14);
+            --plate-bg: #020617;
+            --plate-text: #fbbf24;
+            --video-bg: #020617;
+            --shadow: 0 4px 12px rgba(2, 6, 23, 0.35);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            transition: background-color 0.2s ease, color 0.2s ease;
+        }
+        button:focus-visible, input:focus-visible, select:focus-visible {
+            outline: 2px solid var(--info);
+            outline-offset: 2px;
+        }
+        header {
+            background: var(--panel);
+            border-bottom: 1px solid var(--border);
+            padding: 12px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+            box-shadow: var(--shadow);
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .brand-logo {
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            background: linear-gradient(135deg, var(--accent), var(--info));
+            display: grid;
+            place-items: center;
+            font-weight: 800;
+            color: #ffffff;
+            font-size: 15px;
+        }
+        .brand h1 { font-size: 17px; font-weight: 700; letter-spacing: 0.2px; }
+        .brand p { font-size: 12px; color: var(--muted); }
+        .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+        .badge {
+            font-size: 11px;
+            font-weight: 600;
+            padding: 5px 10px;
+            border-radius: 999px;
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            color: var(--muted);
+        }
+        .badge.ok { color: var(--accent); border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.12); }
+        .badge.err { color: var(--danger); border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.12); }
+        .theme-toggle {
+            background: var(--panel-alt);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: border-color 0.15s ease, background-color 0.15s ease;
+        }
+        .theme-toggle:hover { border-color: var(--info); }
+
+        main {
+            flex: 1;
+            display: grid;
+            grid-template-columns: 300px 1fr 410px;
+            gap: 14px;
+            padding: 14px;
+        }
+        @media (max-width: 1200px) {
+            main { grid-template-columns: 1fr; }
+        }
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            min-height: 0;
+            box-shadow: var(--shadow);
+            transition: background-color 0.2s ease, border-color 0.2s ease;
+        }
+        .panel-title {
+            font-size: 12px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.7px;
+            color: var(--info);
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 8px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        label { font-size: 12px; color: var(--muted); font-weight: 600; display: block; margin-bottom: 6px; }
+        .file-box {
+            border: 1.5px dashed var(--border);
+            border-radius: 10px;
+            padding: 12px;
+            background: var(--panel-alt);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .file-name {
+            font-size: 12px;
+            color: var(--text);
+            word-break: break-all;
+            background: var(--panel);
+            padding: 7px 10px;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+        }
+        .btn {
+            border: none;
+            border-radius: 8px;
+            padding: 9px 14px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: 0.15s ease;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+        }
+        .btn-primary { background: var(--accent); color: var(--accent-ink); }
+        .btn-primary:hover:not(:disabled) { background: var(--accent-hover); color: #fff; }
+        .btn-secondary { background: var(--panel-alt); color: var(--text); border: 1px solid var(--border); }
+        .btn-secondary:hover:not(:disabled) { border-color: var(--info); color: var(--info); }
+        .btn-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-border); }
+        .btn-amber:hover:not(:disabled) { filter: brightness(0.95); }
+        .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+        .presets { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+        .preset-btn {
+            padding: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            border-radius: 6px;
+            background: var(--panel-alt);
+            color: var(--muted);
+            border: 1px solid var(--border);
+            cursor: pointer;
+            font-variant-numeric: tabular-nums;
+        }
+        .preset-btn.active { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+        input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+        .video-stage {
+            flex: 1;
+            background: var(--video-bg);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            min-height: 360px;
+            position: relative;
+        }
+        video { width: 100%; height: 100%; max-height: 540px; object-fit: contain; background: #020617; }
+        .empty-video { text-align: center; color: var(--muted); font-size: 13px; padding: 24px; line-height: 1.5; }
+        .meta-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            font-size: 12px;
+            color: var(--muted);
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-variant-numeric: tabular-nums;
+        }
+        .meta-strip strong { color: var(--text); }
+
+        .metrics-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+        }
+        .metric-card {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+        }
+        .metric-card .lbl { font-size: 11px; color: var(--muted); }
+        .metric-card .val {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--accent);
+            margin-top: 2px;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .table-wrap {
+            flex: 1;
+            overflow: auto;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            max-height: 300px;
+        }
+        table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+        th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+        th { background: var(--panel-alt); color: var(--muted); position: sticky; top: 0; font-weight: 600; }
+        .pill {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            background: var(--info-bg);
+            color: var(--info);
+        }
+        .plate {
+            font-family: 'Consolas', monospace;
+            font-weight: 700;
+            background: var(--plate-bg);
+            border: 1px solid var(--border);
+            padding: 2px 7px;
+            border-radius: 5px;
+            color: var(--plate-text);
+        }
+
+        .history-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 180px;
+            overflow-y: auto;
+        }
+        .history-item {
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            font-size: 12px;
+            cursor: pointer;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .history-item:hover { border-color: var(--info); }
+
+        .reid-box {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            font-size: 12px;
+        }
+        .reid-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; }
+        select {
+            background: var(--panel);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 6px;
+            font-size: 12px;
+        }
+
+        footer {
+            background: var(--panel);
+            border-top: 1px solid var(--border);
+            padding: 10px 20px;
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+        }
+        .progress-track {
+            flex: 1;
+            height: 8px;
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .progress-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--accent), var(--info));
+            transition: width 0.25s ease;
+        }
+    </style>
+</head>
+<body>
+<header>
+    <div class="brand">
+        <img src="/cartag.svg" alt="CarTag ID" width="38" height="38" style="border-radius:10px; display:block;">
+        <div>
+            <h1>CarTag ID — Sistem Pengenalan Mobil Otomatis</h1>
+            <p>YOLO26 (COCO + Tipe Mobil + Plat) &bull; PaddleOCR GPU 3.2.0 &bull; Tracker &amp; Re-ID Embedding</p>
+        </div>
+    </div>
+    <div class="header-right">
+        <div class="badges">
+            <span id="badgeDb" class="badge">MySQL: Memeriksa...</span>
+            <span id="badgeGpu" class="badge">YOLO26 GPU: Memeriksa...</span>
+            <span id="badgeOcr" class="badge">PaddleOCR GPU: Memeriksa...</span>
+        </div>
+        <button type="button" id="themeToggle" class="theme-toggle" aria-label="Ganti tema Light atau Dark">
+            <span id="themeIcon">🌙</span>
+            <span id="themeLabel">Dark</span>
+        </button>
+    </div>
+</header>
+
+<main>
+    <!-- Panel Kiri: Area Masukan -->
+    <section class="panel">
+        <div class="panel-title">Area Masukan</div>
+
+        <div>
+            <label>Berkas Rekaman Video (MP4 1080p 30fps)</label>
+            <div class="file-box">
+                <div id="fileName" class="file-name">Belum ada berkas dipilih</div>
+                <input type="file" id="videoInput" accept="video/mp4,video/*" hidden>
+                <button type="button" class="btn btn-secondary" id="btnPickFile">Pilih File</button>
+            </div>
+        </div>
+
+        <div>
+            <label>Confidence Threshold: <span id="confLabel" style="color:var(--info)">0.50</span></label>
+            <div class="presets">
+                <button type="button" class="preset-btn" data-conf="0.25">0.25</button>
+                <button type="button" class="preset-btn active" data-conf="0.50">0.50</button>
+                <button type="button" class="preset-btn" data-conf="0.75">0.75</button>
+            </div>
+            <input type="range" id="confSlider" min="0.10" max="0.90" step="0.05" value="0.50">
+        </div>
+
+        <button type="button" class="btn btn-primary" id="btnProcess" disabled>Proses Video (GPU)</button>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <button type="button" class="btn btn-amber" id="btnSaveJson" disabled>Simpan JSON</button>
+            <button type="button" class="btn btn-amber" id="btnSaveCsv" disabled>Simpan CSV</button>
+        </div>
+
+        <div style="margin-top:auto;">
+            <label>Riwayat Pemrosesan (MySQL)</label>
+            <div id="historyList" class="history-list">
+                <div style="color:var(--muted); font-size:12px;">Memuat riwayat...</div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Panel Tengah: Pratinjau Video -->
+    <section class="panel">
+        <div class="panel-title">
+            <span>Pratinjau Video &amp; Deteksi</span>
+            <span id="jobBadge" style="font-size:11px; color:var(--muted)">Idle</span>
+        </div>
+
+        <div class="video-stage">
+            <video id="videoPreview" controls hidden></video>
+            <div id="emptyVideo" class="empty-video">
+                Pilih berkas rekaman video MP4 lalu tekan <strong>Proses Video (GPU)</strong> untuk menampilkan pratinjau kotak deteksi, tipe mobil, dan nomor polisi.
+            </div>
+        </div>
+
+        <div class="meta-strip">
+            <span>Resolusi: <strong id="metaRes">-</strong></span>
+            <span>FPS Video: <strong id="metaFps">-</strong></span>
+            <span>Durasi: <strong id="metaDur">-</strong></span>
+            <span>GPU: <strong id="metaGpu">-</strong></span>
+        </div>
+    </section>
+
+    <!-- Panel Kanan: Tabel CarTag ID & Kinerja Sistem -->
+    <section class="panel">
+        <div class="panel-title">
+            <span>Tabel CarTag ID</span>
+            <span style="color:var(--accent)">Terdeteksi: <strong id="totalVehicles">0</strong> Mobil</span>
+        </div>
+
+        <div class="table-wrap">
+            <table>
+                <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Tipe Mobil</th>
+                    <th>Nomor Polisi</th>
+                    <th>Frame</th>
+                </tr>
+                </thead>
+                <tbody id="carTagBody">
+                <tr>
+                    <td colspan="4" style="text-align:center; color:var(--muted); padding:20px;">
+                        Belum ada data CarTag ID.
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="panel-title" style="margin-top:4px;">Kinerja Sistem</div>
+        <div class="metrics-grid">
+            <div class="metric-card">
+                <div class="lbl">FPS Inferensi</div>
+                <div class="val" id="metricFps">0.0</div>
+            </div>
+            <div class="metric-card">
+                <div class="lbl">Latensi (ms)</div>
+                <div class="val" id="metricLatency">0.0</div>
+            </div>
+            <div class="metric-card">
+                <div class="lbl">Frame Diproses</div>
+                <div class="val" id="metricFrames">0</div>
+            </div>
+        </div>
+        <div id="stageLatencyText" style="font-size:11px; color:var(--muted);">
+            Breakdown tahap: -
+        </div>
+
+        <div class="reid-box">
+            <div style="font-weight:700; color:var(--info);">Pencocokan Re-ID Embedding (Cosine Similarity)</div>
+            <div class="reid-row">
+                <select id="reidSelectA"><option value="">Mobil A</option></select>
+                <select id="reidSelectB"><option value="">Mobil B</option></select>
+                <button type="button" class="btn btn-secondary" id="btnMatchReid" style="padding:6px 10px;">Cocokkan</button>
+            </div>
+            <div id="reidResult" style="color:var(--muted);">Pilih dua mobil untuk membandingkan embedding.</div>
+        </div>
+    </section>
+</main>
+
+<footer>
+    <span id="statusText" style="min-width:260px; font-weight:600;">Status: Siap menerima rekaman video</span>
+    <div class="progress-track">
+        <div id="progressFill" class="progress-fill"></div>
+    </div>
+    <span id="progressPct" style="min-width:42px; text-align:right; color:var(--muted);">0%</span>
+</footer>
+
+<script>
+    const rootEl = document.documentElement;
+    function applyTheme(theme) {
+        if (theme === 'dark') {
+            rootEl.setAttribute('data-theme', 'dark');
+            document.getElementById('themeIcon').textContent = '☀️';
+            document.getElementById('themeLabel').textContent = 'Light';
+        } else {
+            rootEl.removeAttribute('data-theme');
+            document.getElementById('themeIcon').textContent = '🌙';
+            document.getElementById('themeLabel').textContent = 'Dark';
+        }
+        localStorage.setItem('cartag_theme', theme);
+    }
+
+    const savedTheme = localStorage.getItem('cartag_theme')
+        || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    applyTheme(savedTheme);
+
+    document.getElementById('themeToggle').addEventListener('click', () => {
+        const next = rootEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
+    });
+
+    const state = {
+        selectedFile: null,
+        confidence: 0.50,
+        currentJob: null,
+        pollTimer: null,
+    };
+
+    const el = (id) => document.getElementById(id);
+
+    async function checkHealth() {
+        try {
+            const res = await fetch('/api/v1/health');
+            const data = await res.json();
+            const dbOk = data.database === 'mysql_connected';
+            el('badgeDb').textContent = dbOk ? 'MySQL: Terhubung' : 'MySQL: Error';
+            el('badgeDb').className = 'badge ' + (dbOk ? 'ok' : 'err');
+
+            const ai = data.ai_service || {};
+            if (ai.status === 'initializing') {
+                el('badgeGpu').textContent = 'YOLO26 GPU: Memuat model...';
+                el('badgeGpu').className = 'badge';
+                el('badgeOcr').textContent = 'PaddleOCR GPU: Memuat...';
+                el('badgeOcr').className = 'badge';
+                setTimeout(checkHealth, 3000);
+                return;
+            }
+            const gpuOk = ai.status === 'ok';
+            el('badgeGpu').textContent = gpuOk ? `YOLO26 GPU: ${ai.gpu_name || 'CUDA'}` : 'YOLO26 GPU: Offline';
+            el('badgeGpu').className = 'badge ' + (gpuOk ? 'ok' : 'err');
+
+            const ocrOk = gpuOk && ai.ocr_ok;
+            el('badgeOcr').textContent = ocrOk ? `PaddleOCR GPU: ${ai.ocr_device}` : 'PaddleOCR GPU: Offline';
+            el('badgeOcr').className = 'badge ' + (ocrOk ? 'ok' : 'err');
+        } catch {
+            el('badgeDb').textContent = 'Backend: Offline';
+            el('badgeDb').className = 'badge err';
+        }
+    }
+
+    async function loadHistory() {
+        try {
+            const res = await fetch('/api/v1/jobs');
+            const data = await res.json();
+            const list = el('historyList');
+            if (!data.jobs || data.jobs.length === 0) {
+                list.innerHTML = '<div style="color:var(--muted); font-size:12px;">Belum ada riwayat.</div>';
+                return;
+            }
+            list.innerHTML = '';
+            data.jobs.forEach((job) => {
+                const div = document.createElement('div');
+                div.className = 'history-item';
+                div.innerHTML = `
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:170px;">
+                        #${job.id} ${job.original_filename}
+                    </span>
+                    <span style="color:${job.status === 'completed' ? 'var(--accent)' : (job.status === 'failed' ? 'var(--danger)' : 'var(--amber)')}; font-weight:700;">
+                        ${job.total_vehicles} mbl
+                    </span>
+                `;
+                div.onclick = () => renderJob(job);
+                list.appendChild(div);
+            });
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    function setConfidence(val) {
+        state.confidence = parseFloat(val);
+        el('confLabel').textContent = state.confidence.toFixed(2);
+        el('confSlider').value = state.confidence;
+        document.querySelectorAll('.preset-btn').forEach((b) => {
+            b.classList.toggle('active', Math.abs(parseFloat(b.dataset.conf) - state.confidence) < 0.01);
+        });
+    }
+
+    document.querySelectorAll('.preset-btn').forEach((btn) => {
+        btn.addEventListener('click', () => setConfidence(btn.dataset.conf));
+    });
+    el('confSlider').addEventListener('input', (e) => setConfidence(e.target.value));
+
+    el('btnPickFile').addEventListener('click', () => el('videoInput').click());
+    el('videoInput').addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        state.selectedFile = file;
+        el('fileName').textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)`;
+        el('btnProcess').disabled = false;
+        el('statusText').textContent = 'Status: Berkas siap diproses';
+    });
+
+    el('btnProcess').addEventListener('click', async () => {
+        if (!state.selectedFile) return;
+        el('btnProcess').disabled = true;
+        el('statusText').textContent = 'Status: Mengunggah video ke server...';
+        el('progressFill').style.width = '5%';
+        el('progressPct').textContent = '5%';
+
+        const form = new FormData();
+        form.append('video', state.selectedFile);
+        form.append('confidence_threshold', state.confidence.toFixed(2));
+
+        try {
+            const res = await fetch('/api/v1/jobs', { method: 'POST', body: form });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.message || 'Gagal memproses video');
+            }
+            renderJob(data.job);
+            startPolling(data.job.id);
+        } catch (err) {
+            el('statusText').textContent = 'Error: ' + err.message;
+            el('btnProcess').disabled = false;
+        }
+    });
+
+    function startPolling(jobId) {
+        if (state.pollTimer) clearInterval(state.pollTimer);
+        state.pollTimer = setInterval(async () => {
+            try {
+                const res = await fetch(`/api/v1/jobs/${jobId}`);
+                const data = await res.json();
+                renderJob(data.job);
+                if (data.job.status === 'completed' || data.job.status === 'failed') {
+                    clearInterval(state.pollTimer);
+                    state.pollTimer = null;
+                    el('btnProcess').disabled = !state.selectedFile;
+                    loadHistory();
+                }
+            } catch (e) {
+                console.error(e);
+            }
+        }, 1200);
+    }
+
+    function renderJob(job) {
+        state.currentJob = job;
+        el('jobBadge').textContent = `Job #${job.id} (${job.status.toUpperCase()})`;
+        el('metaRes').textContent = job.resolution || '-';
+        el('metaFps').textContent = job.fps_input ? `${job.fps_input} fps` : '-';
+        el('metaDur').textContent = job.duration_seconds ? `${job.duration_seconds} dtk` : '-';
+        el('metaGpu').textContent = job.gpu_device || '-';
+
+        el('metricFps').textContent = (job.fps_processing || 0).toFixed(1);
+        el('metricLatency').textContent = (job.avg_latency_ms || 0).toFixed(1);
+        el('metricFrames').textContent = job.processed_frames || 0;
+        el('totalVehicles').textContent = job.total_vehicles || 0;
+
+        if (job.stage_latencies) {
+            const s = job.stage_latencies;
+            el('stageLatencyText').textContent =
+                `Deteksi: ${s.deteksi_mobil_ms ?? 0}ms | Klasifikasi: ${s.klasifikasi_ms ?? 0}ms | Re-ID: ${s.reid_ms ?? 0}ms | Plat+OCR: ${s.deteksi_ocr_plat_ms ?? 0}ms`;
+        }
+
+        const pct = job.total_frames > 0
+            ? Math.min(100, Math.round((job.processed_frames / job.total_frames) * 100))
+            : (job.status === 'completed' ? 100 : 10);
+        el('progressFill').style.width = `${pct}%`;
+        el('progressPct').textContent = `${pct}%`;
+
+        if (job.status === 'processing') {
+            el('statusText').textContent = `Status: Memproses frame ${job.processed_frames}/${job.total_frames || '?'} pada GPU...`;
+        } else if (job.status === 'completed') {
+            el('statusText').textContent = `Status: Selesai — ${job.total_vehicles} mobil teridentifikasi.`;
+            el('btnSaveJson').disabled = false;
+            el('btnSaveCsv').disabled = false;
+            if (job.video_url && el('videoPreview').dataset.src !== job.video_url) {
+                el('videoPreview').src = job.video_url;
+                el('videoPreview').dataset.src = job.video_url;
+                el('videoPreview').hidden = false;
+                el('emptyVideo').hidden = true;
+            }
+        } else if (job.status === 'failed') {
+            el('statusText').textContent = `Status Gagal: ${job.error_message || 'Terjadi kesalahan'}`;
+        }
+
+        const tbody = el('carTagBody');
+        const selA = el('reidSelectA');
+        const selB = el('reidSelectB');
+        const tags = job.car_tags || [];
+        if (tags.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--muted); padding:20px;">Belum ada mobil terdeteksi.</td></tr>';
+            selA.innerHTML = '<option value="">Mobil A</option>';
+            selB.innerHTML = '<option value="">Mobil B</option>';
+        } else {
+            tbody.innerHTML = '';
+            selA.innerHTML = '';
+            selB.innerHTML = '';
+            tags.forEach((t) => {
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><strong>${t.cartag_code}</strong><br><span style="color:var(--muted);font-size:11px;">${t.track_id}</span></td>
+                    <td><span class="pill">${t.vehicle_type}</span><br><span style="color:var(--muted);font-size:11px;">${(t.vehicle_type_confidence * 100).toFixed(1)}%</span></td>
+                    <td><span class="plate">${t.plate_number}</span><br><span style="color:var(--muted);font-size:11px;">${(t.plate_confidence * 100).toFixed(1)}%</span></td>
+                    <td style="color:var(--muted);">${t.first_frame}-${t.last_frame}</td>
+                `;
+                tbody.appendChild(tr);
+
+                const optA = new Option(`${t.cartag_code} (${t.plate_number})`, t.id);
+                const optB = new Option(`${t.cartag_code} (${t.plate_number})`, t.id);
+                selA.add(optA);
+                selB.add(optB);
+            });
+            if (tags.length > 1) selB.selectedIndex = 1;
+        }
+    }
+
+    el('btnSaveJson').addEventListener('click', () => {
+        if (state.currentJob) window.open(state.currentJob.export_json_url, '_blank');
+    });
+    el('btnSaveCsv').addEventListener('click', () => {
+        if (state.currentJob) window.open(state.currentJob.export_csv_url, '_blank');
+    });
+
+    el('btnMatchReid').addEventListener('click', async () => {
+        const a = el('reidSelectA').value;
+        const b = el('reidSelectB').value;
+        if (!a || !b) return;
+        const res = await fetch('/api/v1/cartags/match', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ car_tag_a_id: parseInt(a), car_tag_b_id: parseInt(b), threshold: 0.80 }),
+        });
+        const data = await res.json();
+        el('reidResult').innerHTML = `Cosine Similarity: <strong style="color:${data.is_same_vehicle ? 'var(--accent)' : 'var(--amber)'}">${data.cosine_similarity}</strong> (${data.is_same_vehicle ? 'Mobil Sama' : 'Mobil Berbeda'})`;
+    });
+
+    checkHealth();
+    loadHistory();
+</script>
+</body>
+</html>
+

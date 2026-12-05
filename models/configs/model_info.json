@@ -1,0 +1,64 @@
+{
+  "project": "CarTag ID - YOLO26 + PaddleOCR",
+  "gpu_trained_on": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+  "models": {
+    "coco_car_detector": {
+      "file": "weights/yolo26n_coco.pt",
+      "architecture": "YOLO26n (COCO pretrained)",
+      "target_coco_classes": {
+        "2": "car"
+      },
+      "note": "Gunakan classes=[2] saat track() untuk menyaring motorcycle, bus, dan truck."
+    },
+    "vehicle_type_classifier": {
+      "file": "weights/yolo26n_kendaraan_best.pt",
+      "architecture": "YOLO26n",
+      "num_classes": 5,
+      "classes": ["mpv", "suv", "sedan", "hatchback", "sports"],
+      "dataset_total_images": 1500,
+      "dataset_per_class": 300,
+      "val_metrics": {
+        "precision": 0.819,
+        "recall": 0.776,
+        "mAP50": 0.855,
+        "mAP50_95": 0.849
+      },
+      "test_metrics": {
+        "precision": 0.7868,
+        "recall": 0.8069,
+        "mAP50": 0.8866,
+        "mAP50_95": 0.8783
+      }
+    },
+    "license_plate_detector": {
+      "file": "weights/yolo26n_plat_best.pt",
+      "architecture": "YOLO26n",
+      "num_classes": 1,
+      "classes": ["plate"],
+      "dataset_total_images": 1319,
+      "val_metrics": {
+        "precision": 0.994,
+        "recall": 0.988,
+        "mAP50": 0.995,
+        "mAP50_95": 0.601
+      },
+      "test_metrics": {
+        "precision": 0.9975,
+        "recall": 1.0,
+        "mAP50": 0.995,
+        "mAP50_95": 0.5817
+      }
+    },
+    "ocr_engine": {
+      "library": "paddleocr==2.9.1",
+      "backend": "paddlepaddle-gpu==3.2.0",
+      "params": {
+        "use_angle_cls": true,
+        "lang": "en",
+        "use_gpu": true,
+        "gpu_id": 0
+      }
+    }
+  }
+}
+

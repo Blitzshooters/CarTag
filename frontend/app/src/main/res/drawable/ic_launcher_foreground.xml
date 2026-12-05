@@ -1,0 +1,76 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Scale 1.22x around (512, 512) for balanced breathing room inside adaptive icon mask -->
+    <group
+        android:pivotX="512"
+        android:pivotY="512"
+        android:scaleX="1.22"
+        android:scaleY="1.22">
+        <!-- Viewfinder brackets -->
+        <path
+            android:pathData="M312,382V312H382"
+            android:strokeColor="#CCFBF1"
+            android:strokeWidth="26"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M642,312H712V382"
+            android:strokeColor="#CCFBF1"
+            android:strokeWidth="26"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M712,642V712H642"
+            android:strokeColor="#CCFBF1"
+            android:strokeWidth="26"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M382,712H312V642"
+            android:strokeColor="#CCFBF1"
+            android:strokeWidth="26"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+
+        <!-- Car silhouette scaled 1.25x around (512, 514) -->
+        <group
+            android:pivotX="512"
+            android:pivotY="514"
+            android:scaleX="1.25"
+            android:scaleY="1.25">
+            <!-- Left & right wheels -->
+            <path
+                android:fillColor="#064E57"
+                android:pathData="M414,566 H440 A18,18 0 0 1 458,584 V604 A18,18 0 0 1 440,622 H414 A18,18 0 0 1 396,604 V584 A18,18 0 0 1 414,566 Z" />
+            <path
+                android:fillColor="#064E57"
+                android:pathData="M584,566 H610 A18,18 0 0 1 628,584 V604 A18,18 0 0 1 610,622 H584 A18,18 0 0 1 566,604 V584 A18,18 0 0 1 584,566 Z" />
+            <!-- Cabin roof -->
+            <path
+                android:fillColor="#FFFFFF"
+                android:pathData="M392,488 L424,426 Q432,406 454,406 H570 Q592,406 600,426 L632,488 Z" />
+            <!-- Car body -->
+            <path
+                android:fillColor="#FFFFFF"
+                android:pathData="M412,482 H612 A40,40 0 0 1 652,522 V554 A40,40 0 0 1 612,594 H412 A40,40 0 0 1 372,554 V522 A40,40 0 0 1 412,482 Z" />
+            <!-- Windshield -->
+            <path
+                android:fillColor="#064E57"
+                android:pathData="M414,478 L440,432 H584 L610,478 Z" />
+            <!-- Headlights -->
+            <path
+                android:fillColor="#99F6E4"
+                android:pathData="M417,510 H457 A13,13 0 0 1 470,523 V523 A13,13 0 0 1 457,536 H417 A13,13 0 0 1 404,523 V523 A13,13 0 0 1 417,510 Z" />
+            <path
+                android:fillColor="#99F6E4"
+                android:pathData="M567,510 H607 A13,13 0 0 1 620,523 V523 A13,13 0 0 1 607,536 H567 A13,13 0 0 1 554,523 V523 A13,13 0 0 1 567,510 Z" />
+            <!-- License plate -->
+            <path
+                android:fillColor="#99F6E4"
+                android:pathData="M467,540 H557 A9,9 0 0 1 566,549 V569 A9,9 0 0 1 557,578 H467 A9,9 0 0 1 458,569 V549 A9,9 0 0 1 467,540 Z" />
+        </group>
+    </group>
+</vector>

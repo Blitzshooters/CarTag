@@ -1,0 +1,554 @@
+"""
+CarTag ID Computer Vision Pipeline (GPU-Only).
+
+Implements the OOAD architecture from BAB III:
+- CarDetector (YOLO26n COCO pretrained, classes=[2] filtering motorcycle/bus/truck)
+- Tracker (YOLO26 built-in tracker + IoU/Re-ID association)
+- CarClassifier (YOLO26n 5-class vehicle type + GPU Re-ID embedding extractor)
+- PlateRecognizer (YOLO26n license plate detector + PaddleOCR GPU 3.2.0 worker)
+- CarTagID & CarPipeline
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+from ultralytics import YOLO
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODELS_DIR = BASE_DIR / "models" / "weights"
+CONFIG_PATH = BASE_DIR / "models" / "configs" / "model_info.json"
+
+
+class PaddleOCRWorker:
+    """Manages the isolated PaddleOCR GPU subprocess to avoid Windows DLL conflicts."""
+
+    def __init__(self, worker_script: Path) -> None:
+        self._worker_script = worker_script
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self.device: str = "unknown"
+        self._start()
+
+    def _read_json_line(self) -> dict[str, Any]:
+        assert self._proc is not None and self._proc.stdout is not None
+        prefix = "__CARTAG_JSON__:"
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                err = self._proc.stderr.read() if self._proc.stderr else "No stderr"
+                raise RuntimeError(f"PaddleOCR GPU worker exited unexpectedly: {err}")
+            stripped = line.strip()
+            if stripped.startswith(prefix):
+                return json.loads(stripped[len(prefix):])
+
+    def _start(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        log_file = Path(__file__).resolve().parent / "ocr_worker.log"
+        self._stderr_fh = open(log_file, "a", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            [sys.executable, str(self._worker_script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_fh,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        info = self._read_json_line()
+        if not info.get("ready"):
+            raise RuntimeError(f"PaddleOCR GPU worker not ready: {info}")
+        self.device = str(info.get("device", "gpu:0"))
+
+    def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start()
+            assert self._proc is not None and self._proc.stdin
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+            return self._read_json_line()
+
+    def ping(self) -> dict[str, Any]:
+        return self._request({"cmd": "ping"})
+
+    def recognize(self, plate_crop: np.ndarray) -> tuple[str, float]:
+        ok, buf = cv2.imencode(".jpg", plate_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            return "", 0.0
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+        resp = self._request({"cmd": "ocr", "image_b64": b64})
+        if not resp.get("ok"):
+            return "", 0.0
+        return str(resp.get("text", "")), float(resp.get("confidence", 0.0))
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                try:
+                    assert self._proc.stdin
+                    self._proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                    self._proc.stdin.flush()
+                    self._proc.wait(timeout=3)
+                except Exception:
+                    self._proc.kill()
+                finally:
+                    self._proc = None
+
+
+@dataclass
+class CarTagID:
+    """Unified vehicle identity combining Tracker ID, vehicle type, plate number, and Re-ID."""
+
+    cartag_code: str
+    track_id: str
+    vehicle_type: str = "unknown"
+    vehicle_type_confidence: float = 0.0
+    plate_number: str = "Tidak Terbaca"
+    plate_confidence: float = 0.0
+    reid_embedding: list[float] = field(default_factory=list)
+    first_frame: int = 0
+    last_frame: int = 0
+    bbox: list[int] = field(default_factory=list)
+    snapshot_path: str | None = None
+
+    @staticmethod
+    def cocokkan(emb_a: list[float], emb_b: list[float]) -> float:
+        """Compute cosine similarity between two Re-ID embedding vectors."""
+        if not emb_a or not emb_b or len(emb_a) != len(emb_b):
+            return 0.0
+        a = np.asarray(emb_a, dtype=np.float32)
+        b = np.asarray(emb_b, dtype=np.float32)
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        if denom <= 1e-8:
+            return 0.0
+        return round(float(np.dot(a, b) / denom), 4)
+
+
+class CarDetector:
+    """Detects and tracks car bodies using YOLO26n COCO (classes=[2] only)."""
+
+    def __init__(self, weights_path: Path, device: int = 0) -> None:
+        self.model = YOLO(str(weights_path))
+        self.device = device
+        self.target_classes = [2]  # COCO class 2 = car (filters motorcycle, bus, truck)
+
+    def track_frame(self, frame: np.ndarray, conf: float) -> list[dict[str, Any]]:
+        results = self.model.track(
+            frame,
+            persist=True,
+            classes=self.target_classes,
+            conf=conf,
+            device=self.device,
+            verbose=False,
+        )
+        detections: list[dict[str, Any]] = []
+        if not results or results[0].boxes is None:
+            return detections
+
+        boxes = results[0].boxes
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+        ids = boxes.id.cpu().numpy() if boxes.id is not None else None
+
+        for idx, box in enumerate(xyxy):
+            x1, y1, x2, y2 = [int(v) for v in box]
+            track_num = int(ids[idx]) if ids is not None else (idx + 1)
+            detections.append(
+                {
+                    "track_id": f"T{track_num}",
+                    "bbox": [x1, y1, x2, y2],
+                    "conf": float(confs[idx]),
+                }
+            )
+        return detections
+
+
+class CarClassifier:
+    """Classifies cropped car bodies into 5 vehicle types and extracts GPU Re-ID embeddings."""
+
+    def __init__(self, weights_path: Path, device: int = 0) -> None:
+        self.model = YOLO(str(weights_path))
+        self.device = device
+        self.torch_device = torch.device(f"cuda:{device}")
+        self.model.model.to(self.torch_device).eval()
+        self.class_names: dict[int, str] = self.model.names
+        self._detect_head = list(self.model.model.model.children())[-1]
+
+    def classify(self, car_crop: np.ndarray) -> tuple[str, float]:
+        results = self.model.predict(
+            car_crop,
+            conf=0.20,
+            device=self.device,
+            verbose=False,
+        )
+        if not results or results[0].boxes is None or len(results[0].boxes) == 0:
+            # Check classification probs if model is cls-head
+            if results and getattr(results[0], "probs", None) is not None:
+                probs = results[0].probs
+                top_idx = int(probs.top1)
+                return str(self.class_names.get(top_idx, "unknown")).upper(), float(probs.top1conf)
+            return "UNKNOWN", 0.0
+
+        boxes = results[0].boxes
+        best_idx = int(torch.argmax(boxes.conf).item())
+        cls_id = int(boxes.cls[best_idx].item())
+        conf = float(boxes.conf[best_idx].item())
+        label = str(self.class_names.get(cls_id, "unknown")).upper()
+        return label, round(conf, 4)
+
+    def embed(self, car_crop: np.ndarray) -> list[float]:
+        """Extract a zero-centered YOLO26n backbone + spatial color Re-ID embedding on GPU."""
+        resized = cv2.resize(car_crop, (224, 224))
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        tensor = (
+            torch.from_numpy(rgb)
+            .to(self.torch_device, dtype=torch.float32)
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+            / 255.0
+        )
+
+        captured: list[Any] = []
+
+        def _hook(_mod: Any, inp: tuple[Any, ...], _out: Any) -> None:
+            if inp:
+                captured.append(inp[0])
+
+        handle = self._detect_head.register_forward_hook(_hook)
+        try:
+            with torch.no_grad():
+                _ = self.model.model(tensor)
+        finally:
+            handle.remove()
+
+        pooled: list[torch.Tensor] = []
+        head_in = captured[0] if captured else None
+        if isinstance(head_in, (list, tuple)) and len(head_in) >= 2:
+            for f in head_in[1:]:
+                g = F.adaptive_avg_pool2d(f, 1).flatten(1)
+                g = g - g.mean(dim=1, keepdim=True)
+                pooled.append(F.normalize(g, p=2, dim=1) * 0.5)
+
+        small = F.adaptive_avg_pool2d(tensor, (4, 4))
+        small_centered = (small - small.mean(dim=(2, 3), keepdim=True)).flatten(1)
+        mean_rgb = (tensor.mean(dim=(2, 3)) - 0.5) * 2.0
+        color_feat = F.normalize(torch.cat([small_centered, mean_rgb], dim=1), p=2, dim=1) * 0.9
+
+        feat = torch.cat([*pooled, color_feat], dim=1)
+        feat = F.normalize(feat, p=2, dim=1).squeeze(0)
+        return [round(float(x), 5) for x in feat.cpu().tolist()]
+
+
+class PlateRecognizer:
+    """Detects license plate bbox with YOLO26n (GPU) and reads text with PaddleOCR (GPU)."""
+
+    def __init__(self, weights_path: Path, ocr_worker: PaddleOCRWorker, device: int = 0) -> None:
+        self.model = YOLO(str(weights_path))
+        self.ocr_worker = ocr_worker
+        self.device = device
+
+    def recognize(self, car_crop: np.ndarray) -> tuple[str, float, list[int] | None]:
+        results = self.model.predict(
+            car_crop,
+            conf=0.25,
+            device=self.device,
+            verbose=False,
+        )
+        if not results or results[0].boxes is None or len(results[0].boxes) == 0:
+            return "", 0.0, None
+
+        boxes = results[0].boxes
+        best_idx = int(torch.argmax(boxes.conf).item())
+        px1, py1, px2, py2 = [int(v) for v in boxes.xyxy[best_idx].cpu().numpy()]
+
+        h, w = car_crop.shape[:2]
+        pad_x = max(2, int((px2 - px1) * 0.08))
+        pad_y = max(2, int((py2 - py1) * 0.10))
+        cx1 = max(0, px1 - pad_x)
+        cy1 = max(0, py1 - pad_y)
+        cx2 = min(w, px2 + pad_x)
+        cy2 = min(h, py2 + pad_y)
+
+        plate_crop = car_crop[cy1:cy2, cx1:cx2]
+        if plate_crop.size == 0:
+            return "", 0.0, [px1, py1, px2, py2]
+
+        text, ocr_conf = self.ocr_worker.recognize(plate_crop)
+        return text, ocr_conf, [px1, py1, px2, py2]
+
+
+class CarPipeline:
+    """Orchestrates the end-to-end CarTag ID video processing pipeline on GPU."""
+
+    def __init__(self) -> None:
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA GPU is required for YOLO26. CPU mode is disabled.")
+
+        self.device = 0
+        self.gpu_name = torch.cuda.get_device_name(0)
+
+        coco_weights = MODELS_DIR / "yolo26n_coco.pt"
+        car_weights = MODELS_DIR / "yolo26n_kendaraan_best.pt"
+        plate_weights = MODELS_DIR / "yolo26n_plat_best.pt"
+
+        for w in (coco_weights, car_weights, plate_weights):
+            if not w.exists():
+                raise FileNotFoundError(f"Model weight not found: {w}")
+
+        self.ocr_worker = PaddleOCRWorker(Path(__file__).resolve().parent / "ocr_worker.py")
+        self.car_detector = CarDetector(coco_weights, device=self.device)
+        self.car_classifier = CarClassifier(car_weights, device=self.device)
+        self.plate_recognizer = PlateRecognizer(plate_weights, self.ocr_worker, device=self.device)
+
+    @staticmethod
+    def validate_video(video_path: Path) -> dict[str, Any]:
+        if not video_path.exists():
+            raise ValueError(f"File video tidak ditemukan: {video_path}")
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise ValueError("Berkas tidak dapat dibuka sebagai video MP4 yang valid.")
+
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+
+        if width <= 0 or height <= 0 or total_frames <= 0:
+            raise ValueError("Berkas video rusak atau tidak memiliki frame.")
+
+        return {
+            "width": width,
+            "height": height,
+            "resolution": f"{width}x{height}",
+            "fps_input": round(fps, 2),
+            "total_frames": total_frames,
+            "duration_seconds": round(total_frames / max(fps, 1.0), 2),
+            "is_standard_1080p_30fps": (width == 1920 and height == 1080 and 28.0 <= fps <= 32.0),
+        }
+
+    @staticmethod
+    def _create_video_writer(output_path: Path, width: int, height: int, fps: float) -> cv2.VideoWriter:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        for codec in ("mp4v", "XVID"):
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
+            if writer.isOpened():
+                return writer
+            writer.release()
+        raise RuntimeError("Gagal menginisialisasi VideoWriter untuk output MP4.")
+
+    def run(
+        self,
+        video_path: Path,
+        output_video_path: Path,
+        snapshots_dir: Path,
+        confidence_threshold: float = 0.50,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        meta = self.validate_video(video_path)
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+        # Reset tracker state cleanly per video by reinitializing predictor tracker if present
+        if hasattr(self.car_detector.model, "predictor") and self.car_detector.model.predictor is not None:
+            self.car_detector.model.predictor = None
+
+        cap = cv2.VideoCapture(str(video_path))
+        width, height = meta["width"], meta["height"]
+        fps_in = meta["fps_input"] or 30.0
+        total_frames = meta["total_frames"]
+
+        writer = self._create_video_writer(output_video_path, width, height, fps_in)
+
+        tracks: dict[str, CarTagID] = {}
+        stage_totals = {
+            "deteksi_mobil_ms": 0.0,
+            "klasifikasi_ms": 0.0,
+            "reid_ms": 0.0,
+            "deteksi_ocr_plat_ms": 0.0,
+        }
+        processed_frames = 0
+        pipeline_start = time.perf_counter()
+
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                processed_frames += 1
+
+                # 1. Detect & track cars (YOLO26n COCO GPU, classes=[2])
+                t0 = time.perf_counter()
+                detections = self.car_detector.track_frame(frame, conf=confidence_threshold)
+                t1 = time.perf_counter()
+                stage_totals["deteksi_mobil_ms"] += (t1 - t0) * 1000.0
+
+                for det in detections:
+                    tid = det["track_id"]
+                    x1, y1, x2, y2 = det["bbox"]
+                    x1c, y1c = max(0, x1), max(0, y1)
+                    x2c, y2c = min(width, x2), min(height, y2)
+                    if x2c <= x1c or y2c <= y1c:
+                        continue
+
+                    car_crop = frame[y1c:y2c, x1c:x2c]
+
+                    if tid not in tracks:
+                        tracks[tid] = CarTagID(
+                            cartag_code=f"CT-{len(tracks) + 1:04d}",
+                            track_id=tid,
+                            first_frame=processed_frames,
+                            last_frame=processed_frames,
+                            bbox=[x1c, y1c, x2c, y2c],
+                        )
+                    entry = tracks[tid]
+                    entry.last_frame = processed_frames
+                    entry.bbox = [x1c, y1c, x2c, y2c]
+
+                    # Run classification/Re-ID/OCR every frame if unknown, or every 5 frames to boost FPS
+                    should_analyze = (
+                        entry.vehicle_type == "unknown"
+                        or entry.plate_number == "Tidak Terbaca"
+                        or processed_frames % 5 == 0
+                    )
+
+                    plate_box_abs = None
+                    if should_analyze:
+                        # 2. Vehicle type classification (YOLO26n GPU)
+                        tc0 = time.perf_counter()
+                        vtype, vconf = self.car_classifier.classify(car_crop)
+                        tc1 = time.perf_counter()
+                        stage_totals["klasifikasi_ms"] += (tc1 - tc0) * 1000.0
+                        if vconf >= entry.vehicle_type_confidence and vtype != "UNKNOWN":
+                            entry.vehicle_type = vtype
+                            entry.vehicle_type_confidence = vconf
+
+                        # 3. Re-ID embedding extraction (GPU)
+                        tr0 = time.perf_counter()
+                        emb = self.car_classifier.embed(car_crop)
+                        tr1 = time.perf_counter()
+                        stage_totals["reid_ms"] += (tr1 - tr0) * 1000.0
+                        if not entry.reid_embedding:
+                            entry.reid_embedding = emb
+                        else:
+                            # Running average + L2 renorm
+                            merged = np.asarray(entry.reid_embedding) * 0.7 + np.asarray(emb) * 0.3
+                            norm = float(np.linalg.norm(merged))
+                            if norm > 1e-8:
+                                entry.reid_embedding = [round(float(v), 5) for v in (merged / norm)]
+
+                        # 4. License plate detection (YOLO26n GPU) + PaddleOCR (GPU)
+                        tp0 = time.perf_counter()
+                        plate_txt, plate_conf, pbox = self.plate_recognizer.recognize(car_crop)
+                        tp1 = time.perf_counter()
+                        stage_totals["deteksi_ocr_plat_ms"] += (tp1 - tp0) * 1000.0
+
+                        if pbox is not None:
+                            plate_box_abs = [
+                                x1c + pbox[0],
+                                y1c + pbox[1],
+                                x1c + pbox[2],
+                                y1c + pbox[3],
+                            ]
+
+                        if plate_txt and len(plate_txt) >= 3 and plate_conf >= entry.plate_confidence:
+                            entry.plate_number = plate_txt
+                            entry.plate_confidence = plate_conf
+
+                    # Save snapshot once we have a good crop
+                    if entry.snapshot_path is None:
+                        snap_file = snapshots_dir / f"{entry.cartag_code}_{tid}.jpg"
+                        cv2.imwrite(str(snap_file), car_crop)
+                        entry.snapshot_path = str(snap_file)
+
+                    # Draw bounding box & label on preview frame
+                    cv2.rectangle(frame, (x1c, y1c), (x2c, y2c), (16, 185, 129), 2)
+                    if plate_box_abs is not None:
+                        cv2.rectangle(
+                            frame,
+                            (plate_box_abs[0], plate_box_abs[1]),
+                            (plate_box_abs[2], plate_box_abs[3]),
+                            (245, 158, 11),
+                            2,
+                        )
+                    label = f"{entry.cartag_code} ({tid}) | {entry.vehicle_type} | {entry.plate_number}"
+                    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                    cv2.rectangle(frame, (x1c, max(0, y1c - th - 10)), (x1c + tw + 10, y1c), (16, 185, 129), -1)
+                    cv2.putText(
+                        frame,
+                        label,
+                        (x1c + 5, max(15, y1c - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (15, 23, 42),
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+                writer.write(frame)
+
+                if progress_cb and (processed_frames % 10 == 0 or processed_frames == total_frames):
+                    elapsed = max(time.perf_counter() - pipeline_start, 1e-6)
+                    progress_cb(
+                        {
+                            "processed_frames": processed_frames,
+                            "total_frames": total_frames,
+                            "fps_processing": round(processed_frames / elapsed, 2),
+                            "total_vehicles": len(tracks),
+                        }
+                    )
+        finally:
+            cap.release()
+            writer.release()
+
+        total_elapsed = max(time.perf_counter() - pipeline_start, 1e-6)
+        fps_processing = round(processed_frames / total_elapsed, 2)
+        avg_latency_ms = round((total_elapsed * 1000.0) / max(processed_frames, 1), 2)
+        stage_latencies = {
+            k: round(v / max(processed_frames, 1), 2) for k, v in stage_totals.items()
+        }
+
+        car_tags = [
+            {
+                "cartag_code": c.cartag_code,
+                "track_id": c.track_id,
+                "vehicle_type": c.vehicle_type.lower(),
+                "vehicle_type_confidence": c.vehicle_type_confidence,
+                "plate_number": c.plate_number,
+                "plate_confidence": c.plate_confidence,
+                "reid_embedding": c.reid_embedding,
+                "first_frame": c.first_frame,
+                "last_frame": c.last_frame,
+                "bbox": c.bbox,
+                "snapshot_path": c.snapshot_path,
+            }
+            for c in tracks.values()
+        ]
+
+        return {
+            "meta": meta,
+            "processed_frames": processed_frames,
+            "fps_processing": fps_processing,
+            "avg_latency_ms": avg_latency_ms,
+            "stage_latencies": stage_latencies,
+            "total_vehicles": len(car_tags),
+            "car_tags": car_tags,
+            "gpu_device": self.gpu_name,
+            "ocr_device": self.ocr_worker.device,
+        }
