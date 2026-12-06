@@ -11,6 +11,8 @@ import androidx.lifecycle.viewModelScope
 import com.tanilink.cartag.data.local.CarTagEncryptedDbHelper
 import com.tanilink.cartag.data.remote.CarTagApiClient
 import com.tanilink.cartag.data.remote.CarTagDto
+import com.tanilink.cartag.data.remote.SearchSimilarRequest
+import com.tanilink.cartag.data.remote.SimilarCarMatchDto
 import com.tanilink.cartag.data.remote.VideoJobDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +30,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import kotlin.math.sqrt
 
+data class HistoryCarTagItem(
+    val jobId: Long,
+    val jobFilename: String,
+    val tag: CarTagDto
+)
+
 data class CarTagUiState(
     val serverUrl: String = "http://192.168.1.4:8000",
     val selectedVideoUri: Uri? = null,
@@ -43,6 +51,12 @@ data class CarTagUiState(
     val cipherVersion: String = "SQLCipher",
     val currentJob: VideoJobDto? = null,
     val savedLocalJobs: List<VideoJobDto> = emptyList(),
+    val allHistoryTags: List<HistoryCarTagItem> = emptyList(),
+    val selectedSimilarTarget: HistoryCarTagItem? = null,
+    val similarTopK: Int = 10,
+    val similarMinCosine: Float = 0.50f,
+    val isSearchingSimilar: Boolean = false,
+    val similarResults: List<SimilarCarMatchDto> = emptyList(),
     val reidMatchScore: Double? = null,
     val reidMatchText: String = "Pilih dua mobil lalu klik Cocokkan."
 )
@@ -73,6 +87,29 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         checkHealth()
+        syncHistoryWithServer()
+    }
+
+    fun syncHistoryWithServer() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val remoteJobs = CarTagApiClient.create(_uiState.value.serverUrl).getJobs().jobs
+                dbHelper.replaceAllFromServer(remoteJobs)
+                val synced = dbHelper.getSavedJobs()
+                _uiState.update { state ->
+                    val merged = synced.flatMap { job ->
+                        job.carTags.map { tag ->
+                            HistoryCarTagItem(jobId = job.id, jobFilename = job.originalFilename, tag = tag)
+                        }
+                    }
+                    state.copy(
+                        savedLocalJobs = synced,
+                        allHistoryTags = merged,
+                        selectedSimilarTarget = state.selectedSimilarTarget ?: merged.firstOrNull()
+                    )
+                }
+            }
+        }
     }
 
     fun updateServerUrl(url: String) {
@@ -81,6 +118,7 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
         prefs.edit().putString("server_url", cleaned).apply()
         _uiState.update { it.copy(serverUrl = cleaned) }
         checkHealth()
+        syncHistoryWithServer()
     }
 
     fun refreshAll() {
@@ -92,11 +130,15 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                     val h = api.health()
                     val ai = h.aiService
                     val gpuOk = ai?.status == "ok" && ai.ocrOk == true
+                    val remoteJobs = runCatching { api.getJobs().jobs }.getOrNull()
+                    if (remoteJobs != null) {
+                        dbHelper.replaceAllFromServer(remoteJobs)
+                    }
                     val activeJob = _uiState.value.currentJob
                     val refreshedJob = if (activeJob != null) {
                         runCatching { api.getJob(activeJob.id).job }.getOrDefault(activeJob)
                     } else {
-                        runCatching { api.getJobs().jobs.firstOrNull() }.getOrNull()
+                        remoteJobs?.firstOrNull()
                     }
                     val localJobs = runCatching { dbHelper.getSavedJobs() }.getOrDefault(_uiState.value.savedLocalJobs)
                     _uiState.update {
@@ -343,6 +385,122 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearReidMatch() {
         _uiState.update { it.copy(reidMatchScore = null) }
+    }
+
+    fun loadAllHistoryTags() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val remoteJobs = runCatching {
+                CarTagApiClient.create(_uiState.value.serverUrl).getJobs().jobs
+            }.getOrDefault(emptyList())
+            val localJobs = runCatching { dbHelper.getSavedJobs() }.getOrDefault(_uiState.value.savedLocalJobs)
+            val sourceJobs = if (remoteJobs.isNotEmpty()) remoteJobs else localJobs
+
+            val merged = sourceJobs.flatMap { job ->
+                job.carTags.map { tag ->
+                    HistoryCarTagItem(
+                        jobId = job.id,
+                        jobFilename = job.originalFilename,
+                        tag = tag
+                    )
+                }
+            }
+            _uiState.update { state ->
+                val target = state.selectedSimilarTarget?.let { prev ->
+                    merged.find { it.tag.id == prev.tag.id && it.jobId == prev.jobId }
+                } ?: merged.firstOrNull()
+                state.copy(
+                    savedLocalJobs = localJobs,
+                    allHistoryTags = merged,
+                    selectedSimilarTarget = target
+                )
+            }
+        }
+    }
+
+    fun selectSimilarTarget(item: HistoryCarTagItem) {
+        _uiState.update { it.copy(selectedSimilarTarget = item, similarResults = emptyList()) }
+    }
+
+    fun setSimilarTopK(topK: Int) {
+        _uiState.update { it.copy(similarTopK = topK.coerceIn(1, 100)) }
+    }
+
+    fun setSimilarMinCosine(minCos: Float) {
+        _uiState.update { it.copy(similarMinCosine = minCos.coerceIn(-1f, 1f)) }
+    }
+
+    fun searchSimilarVehicles() {
+        val target = _uiState.value.selectedSimilarTarget ?: return
+        val topK = _uiState.value.similarTopK
+        val minCos = _uiState.value.similarMinCosine.toDouble()
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSearchingSimilar = true,
+                    statusText = "Mencari Top $topK kendaraan mirip di seluruh riwayat..."
+                )
+            }
+            val matches = withContext(Dispatchers.IO) {
+                try {
+                    val resp = CarTagApiClient.create(_uiState.value.serverUrl).searchSimilar(
+                        SearchSimilarRequest(
+                            carTagId = target.tag.id,
+                            topK = topK,
+                            minCosine = minCos
+                        )
+                    )
+                    resp.matches
+                } catch (_: Exception) {
+                    // Fallback offline search across local encrypted SQLCipher records
+                    val targetEmb = target.tag.reidEmbedding ?: emptyList()
+                    _uiState.value.allHistoryTags
+                        .filter { !(it.jobId == target.jobId && it.tag.cartagCode == target.tag.cartagCode) }
+                        .map { item ->
+                            val sim = computeCosineScore(targetEmb, item.tag.reidEmbedding ?: emptyList())
+                            SimilarCarMatchDto(
+                                id = item.tag.id,
+                                videoJobId = item.jobId,
+                                jobFilename = item.jobFilename,
+                                cartagCode = item.tag.cartagCode,
+                                trackId = item.tag.trackId,
+                                vehicleType = item.tag.vehicleType,
+                                vehicleTypeConfidence = item.tag.vehicleTypeConfidence,
+                                plateNumber = item.tag.plateNumber,
+                                plateConfidence = item.tag.plateConfidence,
+                                snapshotUrl = item.tag.snapshotUrl,
+                                cosineSimilarity = sim,
+                                isSameVehicle = sim >= 0.80
+                            )
+                        }
+                        .filter { it.cosineSimilarity >= minCos }
+                        .sortedByDescending { it.cosineSimilarity }
+                        .take(topK)
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isSearchingSimilar = false,
+                    similarResults = matches,
+                    statusText = "Ditemukan ${matches.size} kendaraan mirip di riwayat."
+                )
+            }
+        }
+    }
+
+    private fun computeCosineScore(embA: List<Double>, embB: List<Double>): Double {
+        val n = minOf(embA.size, embB.size)
+        if (n == 0) return 0.0
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for (i in 0 until n) {
+            dot += embA[i] * embB[i]
+            normA += embA[i] * embA[i]
+            normB += embB[i] * embB[i]
+        }
+        val denom = sqrt(normA) * sqrt(normB)
+        return if (denom > 1e-8) dot / denom else 0.0
     }
 
     fun matchReid(a: CarTagDto, b: CarTagDto) {

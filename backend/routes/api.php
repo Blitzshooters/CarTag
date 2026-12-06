@@ -16,5 +16,6 @@ Route::prefix('v1')->group(function () {
 
     Route::get('/cartags/{carTag}/snapshot', [CarTagController::class, 'snapshot']);
     Route::post('/cartags/match', [CarTagController::class, 'matchEmbeddings']);
+    Route::post('/cartags/search-similar', [CarTagController::class, 'searchSimilar']);
 });
 

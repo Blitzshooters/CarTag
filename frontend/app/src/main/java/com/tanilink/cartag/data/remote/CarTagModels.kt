@@ -58,3 +58,31 @@ data class CarTagDto(
     @SerializedName("snapshot_url") val snapshotUrl: String?
 )
 
+data class SearchSimilarRequest(
+    @SerializedName("car_tag_id") val carTagId: Long,
+    @SerializedName("top_k") val topK: Int,
+    @SerializedName("min_cosine") val minCosine: Double
+)
+
+data class SearchSimilarResponse(
+    @SerializedName("top_k") val topK: Int,
+    @SerializedName("min_cosine") val minCosine: Double,
+    @SerializedName("total_matches") val totalMatches: Int,
+    val matches: List<SimilarCarMatchDto> = emptyList()
+)
+
+data class SimilarCarMatchDto(
+    val id: Long,
+    @SerializedName("video_job_id") val videoJobId: Long,
+    @SerializedName("job_filename") val jobFilename: String,
+    @SerializedName("cartag_code") val cartagCode: String,
+    @SerializedName("track_id") val trackId: String,
+    @SerializedName("vehicle_type") val vehicleType: String,
+    @SerializedName("vehicle_type_confidence") val vehicleTypeConfidence: Double,
+    @SerializedName("plate_number") val plateNumber: String,
+    @SerializedName("plate_confidence") val plateConfidence: Double,
+    @SerializedName("snapshot_url") val snapshotUrl: String?,
+    @SerializedName("cosine_similarity") val cosineSimilarity: Double,
+    @SerializedName("is_same_vehicle") val isSameVehicle: Boolean
+)
+

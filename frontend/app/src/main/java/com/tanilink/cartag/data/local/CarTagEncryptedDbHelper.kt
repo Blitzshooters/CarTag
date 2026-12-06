@@ -181,6 +181,52 @@ class CarTagEncryptedDbHelper(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("video_jobs_local", "remote_job_id = ?", arrayOf(remoteJobId.toString()))
     }
 
+    fun replaceAllFromServer(jobs: List<VideoJobDto>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("video_jobs_local", null, null)
+            for (job in jobs) {
+                if (job.status != "completed") continue
+                val jobValues = ContentValues().apply {
+                    put("remote_job_id", job.id)
+                    put("original_filename", job.originalFilename)
+                    put("status", job.status)
+                    put("confidence_threshold", job.confidenceThreshold)
+                    put("resolution", job.resolution)
+                    put("fps_input", job.fpsInput ?: 0.0)
+                    put("fps_processing", job.fpsProcessing)
+                    put("avg_latency_ms", job.avgLatencyMs)
+                    put("processed_frames", job.processedFrames)
+                    put("total_frames", job.totalFrames)
+                    put("total_vehicles", job.totalVehicles)
+                    put("video_url", job.videoUrl)
+                    put("saved_at", System.currentTimeMillis())
+                }
+                val localJobId = db.insertOrThrow("video_jobs_local", null, jobValues)
+                for (tag in job.carTags) {
+                    val tagValues = ContentValues().apply {
+                        put("local_job_id", localJobId)
+                        put("cartag_code", tag.cartagCode)
+                        put("track_id", tag.trackId)
+                        put("vehicle_type", tag.vehicleType)
+                        put("vehicle_type_confidence", tag.vehicleTypeConfidence)
+                        put("plate_number", tag.plateNumber)
+                        put("plate_confidence", tag.plateConfidence)
+                        put("reid_embedding_json", gson.toJson(tag.reidEmbedding ?: emptyList<Double>()))
+                        put("first_frame", tag.firstFrame)
+                        put("last_frame", tag.lastFrame)
+                        put("snapshot_url", tag.snapshotUrl)
+                    }
+                    db.insertOrThrow("car_tags_local", null, tagValues)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     private fun getTagsForLocalJob(db: SQLiteDatabase, localJobId: Long): List<CarTagDto> {
         val list = mutableListOf<CarTagDto>()
         val listType = object : TypeToken<List<Double>>() {}.type

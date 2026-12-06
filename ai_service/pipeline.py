@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import cv2
+import imageio_ffmpeg
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -293,6 +294,70 @@ class PlateRecognizer:
         return text, ocr_conf, [px1, py1, px2, py2]
 
 
+class FfmpegGpuVideoWriter:
+    """Pipes BGR24 frames into FFmpeg H.264 NVENC GPU encoder (with libx264 fallback)."""
+
+    def __init__(self, output_path: Path, width: int, height: int, fps: float) -> None:
+        self.output_path = output_path
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        # yuv420p requires even dimensions
+        self.width = width - (width % 2)
+        self.height = height - (height % 2)
+        self.fps = max(float(fps), 1.0)
+        self._exe = imageio_ffmpeg.get_ffmpeg_exe()
+        self._proc = self._spawn("h264_nvenc")
+
+    def _spawn(self, codec: str) -> subprocess.Popen[bytes]:
+        cmd = [
+            self._exe,
+            "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{self.width}x{self.height}",
+            "-pix_fmt", "bgr24",
+            "-r", f"{self.fps:.2f}",
+            "-i", "-",
+            "-c:v", codec,
+        ]
+        if codec == "h264_nvenc":
+            cmd.extend(["-preset", "p4", "-tune", "ll", "-rc", "vbr", "-cq", "23"])
+        else:
+            cmd.extend(["-preset", "ultrafast", "-crf", "23"])
+        cmd.extend([
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(self.output_path),
+        ])
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def write(self, frame: np.ndarray) -> None:
+        if self._proc.stdin is None:
+            return
+        h, w = frame.shape[:2]
+        if w != self.width or h != self.height:
+            frame = frame[:self.height, :self.width]
+        try:
+            self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+        except BrokenPipeError:
+            # Fallback to libx264 if NVENC session limit/error occurs
+            self._proc = self._spawn("libx264")
+            if self._proc.stdin is not None:
+                self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+
+    def release(self) -> None:
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+        self._proc.wait(timeout=30)
+
+
 class CarPipeline:
     """Orchestrates the end-to-end CarTag ID video processing pipeline on GPU."""
 
@@ -344,15 +409,17 @@ class CarPipeline:
         }
 
     @staticmethod
-    def _create_video_writer(output_path: Path, width: int, height: int, fps: float) -> cv2.VideoWriter:
+    def _create_video_writer(output_path: Path, width: int, height: int, fps: float) -> Any:
+        if output_path.suffix.lower() == ".mp4":
+            return FfmpegGpuVideoWriter(output_path, width, height, fps)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        for codec in ("mp4v", "XVID"):
+        for codec in ("VP80", "VP90"):
             fourcc = cv2.VideoWriter_fourcc(*codec)
             writer = cv2.VideoWriter(str(output_path), fourcc, fps, (width, height))
             if writer.isOpened():
                 return writer
             writer.release()
-        raise RuntimeError("Gagal menginisialisasi VideoWriter untuk output MP4.")
+        raise RuntimeError("Gagal menginisialisasi VideoWriter untuk output video.")
 
     def run(
         self,

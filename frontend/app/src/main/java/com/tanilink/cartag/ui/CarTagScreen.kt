@@ -36,8 +36,8 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
@@ -86,6 +86,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.tanilink.cartag.R
 import com.tanilink.cartag.data.remote.CarTagDto
+import com.tanilink.cartag.data.remote.SimilarCarMatchDto
 import com.tanilink.cartag.data.remote.VideoJobDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -134,6 +135,7 @@ private object SnapshotBitmapCache {
 private enum class NavTab(val label: String) {
     DETECT("Deteksi"),
     RESULTS("Hasil & Re-ID"),
+    SIMILAR("Cari Mirip"),
     HISTORY("Riwayat")
 }
 
@@ -176,6 +178,10 @@ fun CarTagApp(
         }
         if (currentTab == NavTab.HISTORY) {
             seenHistoryCount = historyCount
+            vm.syncHistoryWithServer()
+        }
+        if (currentTab == NavTab.SIMILAR) {
+            vm.loadAllHistoryTags()
         }
     }
 
@@ -335,6 +341,12 @@ fun CarTagApp(
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         NavigationBarItem(
+                            selected = currentTab == NavTab.SIMILAR,
+                            onClick = { currentTab = NavTab.SIMILAR },
+                            icon = { Icon(Icons.Default.ManageSearch, contentDescription = null) },
+                            label = { Text(NavTab.SIMILAR.label, maxLines = 1) }
+                        )
+                        NavigationBarItem(
                             selected = currentTab == NavTab.HISTORY,
                             onClick = { currentTab = NavTab.HISTORY },
                             icon = {
@@ -350,12 +362,6 @@ fun CarTagApp(
                                 }
                             },
                             label = { Text(NavTab.HISTORY.label, maxLines = 1) }
-                        )
-                        NavigationBarItem(
-                            selected = false,
-                            onClick = vm::refreshAll,
-                            icon = { Icon(Icons.Default.Refresh, contentDescription = null) },
-                            label = { Text("Refresh", maxLines = 1) }
                         )
                     }
                 }
@@ -458,6 +464,14 @@ fun CarTagApp(
                     onSaveLocal = { vm.saveCurrentJobEncrypted() },
                     onMatchReid = vm::matchReid,
                     onClearReidMatch = vm::clearReidMatch
+                )
+
+                NavTab.SIMILAR -> SimilarSearchScreen(
+                    state = state,
+                    onSelectTarget = vm::selectSimilarTarget,
+                    onTopKChange = vm::setSimilarTopK,
+                    onMinCosineChange = vm::setSimilarMinCosine,
+                    onSearch = vm::searchSimilarVehicles
                 )
 
                 NavTab.HISTORY -> EncryptedHistoryScreen(
@@ -996,6 +1010,373 @@ private fun ReidSearchBottomSheet(
     }
 }
 
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SimilarSearchScreen(
+    state: CarTagUiState,
+    onSelectTarget: (HistoryCarTagItem) -> Unit,
+    onTopKChange: (Int) -> Unit,
+    onMinCosineChange: (Float) -> Unit,
+    onSearch: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val target = state.selectedSimilarTarget
+    var showTargetPicker by remember { mutableStateOf(false) }
+    var previewSnapshot by remember { mutableStateOf<CarTagDto?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard(title = "CARI KEMIRIPAN LINTAS SEMUA RIWAYAT") {
+                Text(
+                    "Pilih satu kendaraan dari seluruh riwayat (${state.allHistoryTags.size} kendaraan tersedia):",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.sp
+                )
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
+                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
+                        .clickable(enabled = state.allHistoryTags.isNotEmpty()) { showTargetPicker = true }
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VehicleSnapshotImage(
+                        snapshotUrl = resolveVideoUrl(target?.tag?.snapshotUrl, state.serverUrl),
+                        modifier = Modifier
+                            .size(60.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = target?.tag?.snapshotUrl != null) {
+                                target?.tag?.let { previewSnapshot = it }
+                            }
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            target?.let { "${it.tag.cartagCode} (${it.tag.trackId}) • ${it.tag.plateNumber}" }
+                                ?: "Belum ada kendaraan",
+                            color = colors.onSurface,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            target?.let { "${it.tag.vehicleType.uppercase()} • Riwayat #${it.jobId}: ${it.jobFilename}" }
+                                ?: "Proses video terlebih dahulu",
+                            color = colors.secondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(Icons.Default.Search, contentDescription = "Pilih Kendaraan", tint = colors.primary)
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Top Kendaraan Ditampilkan: ${state.similarTopK}",
+                    color = colors.secondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 6.dp)
+                ) {
+                    listOf(5, 10, 20, 50).forEach { k ->
+                        FilterChip(
+                            selected = state.similarTopK == k,
+                            onClick = { onTopKChange(k) },
+                            label = { Text("Top $k", maxLines = 1, softWrap = false) }
+                        )
+                    }
+                }
+                Slider(
+                    value = state.similarTopK.toFloat(),
+                    onValueChange = { onTopKChange(kotlin.math.round(it).toInt()) },
+                    valueRange = 1f..50f
+                )
+
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Minimal Cosine Similarity: ${"%.2f".format(state.similarMinCosine)}",
+                    color = colors.primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Slider(
+                    value = state.similarMinCosine,
+                    onValueChange = onMinCosineChange,
+                    valueRange = 0.0f..0.95f
+                )
+
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = onSearch,
+                    enabled = target != null && !state.isSearchingSimilar,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.ManageSearch, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (state.isSearchingSimilar) "Mencari..." else "Cari Kemiripan Cosine Tertinggi")
+                }
+            }
+        }
+
+        item {
+            SectionCard(title = "HASIL PENCARIAN (${state.similarResults.size} KENDARAAN)") {
+                if (state.similarResults.isEmpty()) {
+                    Text(
+                        "Tekan tombol cari untuk menampilkan kendaraan dengan cosine tertinggi di seluruh riwayat.",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        items(state.similarResults.indices.toList(), key = { idx ->
+            val m = state.similarResults[idx]
+            "${m.videoJobId}_${m.id}_${m.cartagCode}_$idx"
+        }) { idx ->
+            val match = state.similarResults[idx]
+            SimilarMatchCard(
+                rank = idx + 1,
+                match = match,
+                serverUrl = state.serverUrl,
+                onImageClick = {
+                    previewSnapshot = CarTagDto(
+                        id = match.id,
+                        cartagCode = match.cartagCode,
+                        trackId = match.trackId,
+                        vehicleType = match.vehicleType,
+                        vehicleTypeConfidence = match.vehicleTypeConfidence,
+                        plateNumber = match.plateNumber,
+                        plateConfidence = match.plateConfidence,
+                        reidEmbedding = null,
+                        firstFrame = 0,
+                        lastFrame = 0,
+                        snapshotUrl = match.snapshotUrl
+                    )
+                }
+            )
+        }
+    }
+
+    if (showTargetPicker) {
+        HistoryTargetSearchBottomSheet(
+            items = state.allHistoryTags,
+            serverUrl = state.serverUrl,
+            onSelect = { chosen ->
+                onSelectTarget(chosen)
+                showTargetPicker = false
+            },
+            onDismiss = { showTargetPicker = false }
+        )
+    }
+
+    if (previewSnapshot != null) {
+        SnapshotPreviewDialog(
+            tag = previewSnapshot!!,
+            serverUrl = state.serverUrl,
+            onDismiss = { previewSnapshot = null }
+        )
+    }
+}
+
+@Composable
+private fun SimilarMatchCard(
+    rank: Int,
+    match: SimilarCarMatchDto,
+    serverUrl: String,
+    onImageClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val scoreColor = if (match.isSameVehicle) colors.primary else colors.tertiary
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, colors.outlineVariant, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            VehicleSnapshotImage(
+                snapshotUrl = resolveVideoUrl(match.snapshotUrl, serverUrl),
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = match.snapshotUrl != null, onClick = onImageClick)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "#$rank • ${match.cartagCode} (${match.trackId})",
+                    color = colors.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Text(
+                    "${match.vehicleType.uppercase()} • ${match.plateNumber}",
+                    color = colors.secondary,
+                    fontSize = 11.sp
+                )
+                Text(
+                    "Riwayat #${match.videoJobId}: ${match.jobFilename}",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    "%.4f".format(match.cosineSimilarity),
+                    color = scoreColor,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+                Text(
+                    if (match.isSameVehicle) "Sama" else "Mirip",
+                    color = scoreColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        LinearProgressIndicator(
+            progress = { match.cosineSimilarity.toFloat().coerceIn(0f, 1f) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(999.dp)),
+            color = scoreColor,
+            trackColor = colors.outlineVariant
+        )
+    }
+}
+
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryTargetSearchBottomSheet(
+    items: List<HistoryCarTagItem>,
+    serverUrl: String,
+    onSelect: (HistoryCarTagItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    var query by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf("SEMUA") }
+
+    val availableTypes = remember(items) {
+        listOf("SEMUA") + items.map { it.tag.vehicleType.uppercase() }.distinct().sorted()
+    }
+
+    val filtered = remember(items, query, selectedType) {
+        val q = query.trim().lowercase()
+        items.filter { item ->
+            val t = item.tag
+            val typeOk = selectedType == "SEMUA" || t.vehicleType.equals(selectedType, ignoreCase = true)
+            val queryOk = q.isEmpty() ||
+                t.cartagCode.lowercase().contains(q) ||
+                t.plateNumber.lowercase().contains(q) ||
+                t.vehicleType.lowercase().contains(q) ||
+                item.jobFilename.lowercase().contains(q)
+            typeOk && queryOk
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.82f)
+                .padding(horizontal = 16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Pilih Kendaraan Target", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+                Text("${filtered.size} / ${items.size}", fontSize = 12.sp, color = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Hapus")
+                        }
+                    }
+                },
+                placeholder = { Text("Cari CT-xxxx, nopol, tipe, atau nama video...") },
+                singleLine = true
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                availableTypes.forEach { t ->
+                    FilterChip(
+                        selected = selectedType == t,
+                        onClick = { selectedType = t },
+                        label = { Text(t, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(filtered.indices.toList(), key = { idx ->
+                    val it = filtered[idx]
+                    "${it.jobId}_${it.tag.id}_${it.tag.cartagCode}_$idx"
+                }) { idx ->
+                    val item = filtered[idx]
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(item) }
+                    ) {
+                        CarTagRow(tag = item.tag, serverUrl = serverUrl)
+                        Text(
+                            "Riwayat #${item.jobId}: ${item.jobFilename}",
+                            fontSize = 10.sp,
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 6.dp, top = 2.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun EncryptedHistoryScreen(
     cipherVersion: String,
@@ -1259,10 +1640,11 @@ private fun ContinuousTickerText(
     val speedPxPerSec = remember(density) { with(density) { 48.dp.toPx() } }
     var containerWidth by remember { mutableIntStateOf(0) }
     var textWidth by remember { mutableIntStateOf(0) }
+    val currentTextWidth by rememberUpdatedState(textWidth)
     var offsetX by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(containerWidth, textWidth) {
-        if (containerWidth <= 0 || textWidth <= 0) return@LaunchedEffect
+    LaunchedEffect(containerWidth) {
+        if (containerWidth <= 0) return@LaunchedEffect
         offsetX = containerWidth.toFloat()
         var lastTimeNanos = 0L
         while (true) {
@@ -1270,7 +1652,8 @@ private fun ContinuousTickerText(
                 if (lastTimeNanos != 0L) {
                     val dt = (frameNanos - lastTimeNanos) / 1_000_000_000f
                     offsetX -= speedPxPerSec * dt
-                    if (offsetX < -textWidth.toFloat()) {
+                    val tw = currentTextWidth.coerceAtLeast(1)
+                    if (offsetX < -tw.toFloat()) {
                         offsetX = containerWidth.toFloat()
                     }
                 }

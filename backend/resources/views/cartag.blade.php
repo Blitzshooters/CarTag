@@ -364,6 +364,8 @@
             z-index: 1000;
             padding: 20px;
         }
+        #vehiclePickerModal { z-index: 1100; }
+        #snapshotModal { z-index: 1200; }
         .img-modal.open { display: flex; }
         .img-modal-card {
             background: var(--panel);
@@ -376,13 +378,59 @@
             flex-direction: column;
             gap: 10px;
         }
-        .img-modal-card img {
-            max-width: 85vw;
-            max-height: 75vh;
+        .img-modal-card img.zoom-img {
+            width: min(760px, 86vw);
+            max-height: 76vh;
+            height: auto;
             object-fit: contain;
             border-radius: 8px;
             background: #020617;
         }
+        .picker-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+            gap: 12px;
+            overflow-y: auto;
+            max-height: 62vh;
+            padding: 4px 6px 4px 2px;
+        }
+        .picker-card {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--panel-alt);
+            cursor: pointer;
+            text-align: left;
+            color: var(--text);
+            transition: border-color 0.15s ease, transform 0.12s ease;
+        }
+        .picker-card:hover { border-color: var(--info); transform: translateY(-1px); }
+        .picker-card img {
+            width: 76px;
+            height: 56px;
+            object-fit: cover;
+            border-radius: 8px;
+            flex-shrink: 0;
+            background: var(--video-bg);
+        }
+        .picker-btn {
+            width: 100%;
+            background: var(--panel);
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 7px 10px;
+            font-size: 12px;
+            text-align: left;
+            cursor: pointer;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .picker-btn:hover { border-color: var(--info); }
         .reid-thumb-empty {
             width: 100%;
             height: 76px;
@@ -568,10 +616,9 @@
 
         <div class="reid-box">
             <div style="font-weight:700; color:var(--info);">Pencocokan Re-ID Embedding (Cosine Similarity)</div>
-            <input type="search" id="reidSearch" placeholder="Cari ID (CT-0001), nopol, atau tipe mobil..." style="background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:12px;">
             <div class="reid-row">
-                <select id="reidSelectA"><option value="">Mobil A</option></select>
-                <select id="reidSelectB"><option value="">Mobil B</option></select>
+                <button type="button" id="btnPickReidA" class="picker-btn">Pilih Mobil A...</button>
+                <button type="button" id="btnPickReidB" class="picker-btn">Pilih Mobil B...</button>
             </div>
             <div class="reid-thumbs">
                 <div class="reid-thumb-card">
@@ -584,6 +631,7 @@
                 </div>
             </div>
             <button type="button" class="btn btn-secondary" id="btnMatchReid" style="width:100%; padding:8px 12px;">Cocokkan Re-ID</button>
+            <button type="button" class="btn btn-amber" id="btnOpenGlobalReid" style="width:100%; padding:7px 12px;">Cari Kemiripan Lintas Riwayat</button>
             <div id="reidResult" style="color:var(--muted);">Pilih dua mobil untuk membandingkan embedding.</div>
         </div>
     </section>
@@ -597,13 +645,50 @@
     <span id="progressPct" style="min-width:42px; text-align:right; color:var(--muted);">0%</span>
 </footer>
 
+<div id="globalReidModal" class="img-modal" role="dialog" aria-modal="true">
+    <div class="img-modal-card" style="width:min(760px, 95vw); max-height:88vh; overflow:hidden;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid var(--border); padding-bottom:8px;">
+            <strong style="font-size:14px; color:var(--info);">Pencarian Kemiripan Re-ID Lintas Semua Riwayat</strong>
+            <button type="button" id="globalReidClose" class="btn btn-secondary" style="padding:4px 10px;">Tutup</button>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr auto; gap:10px; align-items:center;">
+            <button type="button" id="btnPickGlobalTarget" class="picker-btn" style="padding:10px 12px; font-weight:600;">Pilih Kendaraan Target (dengan Thumbnail)...</button>
+            <img id="globalTargetThumb" src="" alt="Target" style="width:92px; height:64px; object-fit:cover; border-radius:8px; border:1px solid var(--border); background:var(--video-bg); display:none; cursor:zoom-in;">
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end;">
+            <div>
+                <label style="margin-bottom:4px;">Top Kendaraan (1–100)</label>
+                <input type="number" id="globalTopK" min="1" max="100" value="10" style="width:100%; background:var(--panel-alt); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 9px; font-size:12px;">
+            </div>
+            <div>
+                <label style="margin-bottom:4px;">Min. Cosine (-1.00 – 1.00)</label>
+                <input type="number" id="globalMinCos" min="-1" max="1" step="0.05" value="0.50" style="width:100%; background:var(--panel-alt); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 9px; font-size:12px;">
+            </div>
+            <button type="button" id="btnRunGlobalReid" class="btn btn-primary" style="padding:8px 16px;">Cari Mirip</button>
+        </div>
+        <div id="globalReidMeta" style="font-size:12px; color:var(--muted);">Pilih kendaraan target lalu klik Cari Mirip.</div>
+        <div id="globalReidResults" style="flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:8px; max-height:46vh; padding-right:4px;"></div>
+    </div>
+</div>
+
+<div id="vehiclePickerModal" class="img-modal" role="dialog" aria-modal="true">
+    <div class="img-modal-card" style="width:min(860px, 95vw); max-height:86vh; overflow:hidden; padding:20px; gap:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-bottom:1px solid var(--border); padding-bottom:10px;">
+            <strong id="vehiclePickerTitle" style="font-size:15px; color:var(--info);">Pilih Kendaraan</strong>
+            <button type="button" id="vehiclePickerClose" class="btn btn-secondary" style="padding:5px 12px;">Tutup</button>
+        </div>
+        <input type="search" id="vehiclePickerSearch" placeholder="Cari CT-xxxx, nopol, tipe mobil, atau nama video..." style="background:var(--panel-alt); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:13px;">
+        <div id="vehiclePickerGrid" class="picker-grid"></div>
+    </div>
+</div>
+
 <div id="snapshotModal" class="img-modal" role="dialog" aria-modal="true">
     <div class="img-modal-card">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
             <strong id="snapshotModalTitle" style="font-size:13px;">Pratinjau Kendaraan</strong>
             <button type="button" id="snapshotModalClose" class="btn btn-secondary" style="padding:4px 10px;">Tutup</button>
         </div>
-        <img id="snapshotModalImg" src="" alt="Potongan Kendaraan">
+        <img id="snapshotModalImg" class="zoom-img" src="" alt="Potongan Kendaraan">
     </div>
 </div>
 
@@ -637,6 +722,12 @@
         maxVideoFps: 30,
         detectFps: 30,
         currentJob: null,
+        allHistoryJobs: [],
+        reidAId: null,
+        reidBId: null,
+        globalTargetId: null,
+        pickerSource: [],
+        pickerOnSelect: null,
         pollTimer: null,
     };
 
@@ -676,6 +767,7 @@
         try {
             const res = await fetch('/api/v1/jobs');
             const data = await res.json();
+            state.allHistoryJobs = data.jobs || [];
             const list = el('historyList');
             if (!data.jobs || data.jobs.length === 0) {
                 list.innerHTML = '<div style="color:var(--muted); font-size:12px;">Belum ada riwayat.</div>';
@@ -877,9 +969,13 @@
             el('statusText').textContent = `Status: Selesai — ${job.total_vehicles} mobil teridentifikasi.`;
             el('btnSaveJson').disabled = false;
             el('btnSaveCsv').disabled = false;
-            if (job.video_url && el('videoPreview').dataset.src !== job.video_url) {
-                el('videoPreview').src = job.video_url;
-                el('videoPreview').dataset.src = job.video_url;
+            if (job.video_url) {
+                const sameOriginUrl = `/api/v1/jobs/${job.id}/video`;
+                if (el('videoPreview').dataset.src !== sameOriginUrl) {
+                    el('videoPreview').src = sameOriginUrl;
+                    el('videoPreview').dataset.src = sameOriginUrl;
+                    el('videoPreview').load();
+                }
                 el('videoPreview').hidden = false;
                 el('emptyVideo').hidden = true;
             }
@@ -888,17 +984,13 @@
         }
 
         const tbody = el('carTagBody');
-        const selA = el('reidSelectA');
-        const selB = el('reidSelectB');
         const tags = job.car_tags || [];
         if (tags.length === 0) {
             tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--muted); padding:20px;">Belum ada mobil terdeteksi.</td></tr>';
-            selA.innerHTML = '<option value="">Mobil A</option>';
-            selB.innerHTML = '<option value="">Mobil B</option>';
+            state.reidAId = null;
+            state.reidBId = null;
         } else {
             tbody.innerHTML = '';
-            selA.innerHTML = '';
-            selB.innerHTML = '';
             tags.forEach((t) => {
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
@@ -908,13 +1000,9 @@
                     <td style="color:var(--muted);">${t.first_frame}-${t.last_frame}</td>
                 `;
                 tbody.appendChild(tr);
-
-                const optA = new Option(`${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`, t.id);
-                const optB = new Option(`${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`, t.id);
-                selA.add(optA);
-                selB.add(optB);
             });
-            if (tags.length > 1) selB.selectedIndex = 1;
+            if (!tags.some((t) => String(t.id) === String(state.reidAId))) state.reidAId = tags[0].id;
+            if (!tags.some((t) => String(t.id) === String(state.reidBId))) state.reidBId = (tags[1] || tags[0]).id;
         }
         updateReidPreviews();
     }
@@ -922,15 +1010,18 @@
     function updateReidPreviews() {
         const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
         const map = new Map(tags.map((t) => [String(t.id), t]));
-        const renderThumb = (selectId, thumbId, capId, fallbackLabel) => {
-            const tag = map.get(String(el(selectId).value));
+        const renderThumb = (tagId, btnId, thumbId, capId, fallbackLabel, btnFallback) => {
+            const tag = map.get(String(tagId));
             const container = el(thumbId);
             const cap = el(capId);
+            const btn = el(btnId);
             if (!tag) {
+                btn.textContent = btnFallback;
                 container.outerHTML = `<div id="${thumbId}" class="reid-thumb-empty">${fallbackLabel}</div>`;
                 cap.textContent = '-';
                 return;
             }
+            btn.textContent = `${tag.cartag_code} • ${tag.vehicle_type.toUpperCase()} • ${tag.plate_number}`;
             cap.textContent = `${tag.cartag_code} • ${tag.vehicle_type.toUpperCase()} • ${tag.plate_number}`;
             if (tag.snapshot_url) {
                 container.outerHTML = `<img id="${thumbId}" src="${tag.snapshot_url}" alt="${tag.cartag_code}" title="Klik untuk perbesar">`;
@@ -939,9 +1030,81 @@
                 container.outerHTML = `<div id="${thumbId}" class="reid-thumb-empty">Tanpa Gambar</div>`;
             }
         };
-        renderThumb('reidSelectA', 'reidThumbA', 'reidCapA', 'Potongan Mobil A');
-        renderThumb('reidSelectB', 'reidThumbB', 'reidCapB', 'Potongan Mobil B');
+        renderThumb(state.reidAId, 'btnPickReidA', 'reidThumbA', 'reidCapA', 'Potongan Mobil A', 'Pilih Mobil A...');
+        renderThumb(state.reidBId, 'btnPickReidB', 'reidThumbB', 'reidCapB', 'Potongan Mobil B', 'Pilih Mobil B...');
     }
+
+    function openVehiclePicker(title, sourceList, onSelect) {
+        state.pickerSource = sourceList || [];
+        state.pickerOnSelect = onSelect;
+        el('vehiclePickerTitle').textContent = title;
+        el('vehiclePickerSearch').value = '';
+        renderVehiclePickerGrid();
+        el('vehiclePickerModal').classList.add('open');
+        el('vehiclePickerSearch').focus();
+    }
+
+    function renderVehiclePickerGrid() {
+        const q = el('vehiclePickerSearch').value.trim().toLowerCase();
+        const grid = el('vehiclePickerGrid');
+        const filtered = state.pickerSource.filter((t) =>
+            !q ||
+            t.cartag_code.toLowerCase().includes(q) ||
+            t.plate_number.toLowerCase().includes(q) ||
+            t.vehicle_type.toLowerCase().includes(q) ||
+            (t.track_id || '').toLowerCase().includes(q) ||
+            (t.job_filename || '').toLowerCase().includes(q)
+        );
+        if (filtered.length === 0) {
+            grid.innerHTML = '<div style="color:var(--muted); font-size:12px; padding:12px;">Tidak ada kendaraan cocok.</div>';
+            return;
+        }
+        grid.innerHTML = '';
+        filtered.forEach((t) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'picker-card';
+            const imgHtml = t.snapshot_url
+                ? `<img src="${t.snapshot_url}" alt="${t.cartag_code}">`
+                : `<div style="width:76px; height:56px; border-radius:8px; border:1px dashed var(--border); display:grid; place-items:center; font-size:10px; color:var(--muted); flex-shrink:0;">No Img</div>`;
+            const jobLine = t.job_filename ? `<div style="font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Riwayat #${t.job_id}: ${t.job_filename}</div>` : '';
+            btn.innerHTML = `
+                ${imgHtml}
+                <div style="min-width:0; flex:1; display:flex; flex-direction:column; gap:4px;">
+                    <div style="font-weight:700; font-size:13px;">${t.cartag_code} <span style="color:var(--muted); font-weight:500;">(${t.track_id})</span></div>
+                    <div style="font-size:11px; color:var(--info); display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><span>${t.vehicle_type.toUpperCase()}</span><span class="plate">${t.plate_number}</span></div>
+                    ${jobLine}
+                </div>
+            `;
+            btn.onclick = () => {
+                el('vehiclePickerModal').classList.remove('open');
+                if (state.pickerOnSelect) state.pickerOnSelect(t);
+            };
+            grid.appendChild(btn);
+        });
+    }
+
+    el('vehiclePickerSearch').addEventListener('input', renderVehiclePickerGrid);
+    el('vehiclePickerClose').addEventListener('click', () => el('vehiclePickerModal').classList.remove('open'));
+    el('vehiclePickerModal').addEventListener('click', (e) => {
+        if (e.target.id === 'vehiclePickerModal') el('vehiclePickerModal').classList.remove('open');
+    });
+
+    el('btnPickReidA').addEventListener('click', () => {
+        const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
+        openVehiclePicker('Pilih Mobil A', tags, (chosen) => {
+            state.reidAId = chosen.id;
+            updateReidPreviews();
+        });
+    });
+
+    el('btnPickReidB').addEventListener('click', () => {
+        const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
+        openVehiclePicker('Pilih Mobil B', tags, (chosen) => {
+            state.reidBId = chosen.id;
+            updateReidPreviews();
+        });
+    });
 
     function openSnapshotModal(tag) {
         el('snapshotModalTitle').textContent = `${tag.cartag_code} (${tag.track_id}) • ${tag.vehicle_type.toUpperCase()} • ${tag.plate_number}`;
@@ -954,11 +1117,108 @@
         if (e.target.id === 'snapshotModal') el('snapshotModal').classList.remove('open');
     });
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') el('snapshotModal').classList.remove('open');
+        if (e.key === 'Escape') {
+            el('snapshotModal').classList.remove('open');
+            el('vehiclePickerModal').classList.remove('open');
+            el('globalReidModal').classList.remove('open');
+        }
     });
 
-    el('reidSelectA').addEventListener('change', updateReidPreviews);
-    el('reidSelectB').addEventListener('change', updateReidPreviews);
+    function getAllHistoryTags() {
+        const rows = [];
+        (state.allHistoryJobs || []).forEach((job) => {
+            (job.car_tags || []).forEach((t) => {
+                rows.push({ ...t, job_id: job.id, job_filename: job.original_filename });
+            });
+        });
+        return rows;
+    }
+
+    function updateGlobalTargetDisplay() {
+        const allTags = getAllHistoryTags();
+        if (!allTags.some((t) => String(t.id) === String(state.globalTargetId))) {
+            state.globalTargetId = allTags[0]?.id || null;
+        }
+        const chosen = allTags.find((t) => String(t.id) === String(state.globalTargetId));
+        const btn = el('btnPickGlobalTarget');
+        const img = el('globalTargetThumb');
+        if (chosen) {
+            btn.textContent = `#${chosen.job_id} ${chosen.job_filename} | ${chosen.cartag_code} • ${chosen.vehicle_type.toUpperCase()} • ${chosen.plate_number}`;
+            if (chosen.snapshot_url) {
+                img.src = chosen.snapshot_url;
+                img.style.display = 'block';
+                img.onclick = () => openSnapshotModal(chosen);
+            } else {
+                img.style.display = 'none';
+            }
+        } else {
+            btn.textContent = 'Belum ada kendaraan di riwayat...';
+            img.style.display = 'none';
+        }
+    }
+
+    el('btnPickGlobalTarget').addEventListener('click', () => {
+        const allTags = getAllHistoryTags();
+        openVehiclePicker('Pilih Kendaraan Target Lintas Riwayat', allTags, (chosen) => {
+            state.globalTargetId = chosen.id;
+            updateGlobalTargetDisplay();
+        });
+    });
+
+    el('btnOpenGlobalReid').addEventListener('click', async () => {
+        await loadHistory();
+        updateGlobalTargetDisplay();
+        el('globalReidModal').classList.add('open');
+    });
+    el('globalReidClose').addEventListener('click', () => el('globalReidModal').classList.remove('open'));
+    el('globalReidModal').addEventListener('click', (e) => {
+        if (e.target.id === 'globalReidModal') el('globalReidModal').classList.remove('open');
+    });
+
+    el('btnRunGlobalReid').addEventListener('click', async () => {
+        const targetId = parseInt(state.globalTargetId, 10);
+        if (!targetId) return;
+        const topK = Math.max(1, Math.min(100, parseInt(el('globalTopK').value, 10) || 10));
+        const minCos = Math.max(-1, Math.min(1, parseFloat(el('globalMinCos').value) || 0));
+
+        el('globalReidMeta').textContent = 'Mencari kemiripan across seluruh riwayat...';
+        const res = await fetch('/api/v1/cartags/search-similar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ car_tag_id: targetId, top_k: topK, min_cosine: minCos }),
+        });
+        const data = await res.json();
+        const matches = data.matches || [];
+        el('globalReidMeta').textContent = `Ditemukan ${matches.length} kendaraan cocok (Top ${data.top_k}, Min Cosine ${data.min_cosine}).`;
+        const box = el('globalReidResults');
+        if (matches.length === 0) {
+            box.innerHTML = '<div style="color:var(--muted); font-size:12px; padding:12px;">Tidak ada kendaraan di riwayat yang memenuhi batas minimal cosine.</div>';
+            return;
+        }
+        box.innerHTML = '';
+        matches.forEach((m, idx) => {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:grid; grid-template-columns:68px 1fr auto; gap:10px; align-items:center; padding:8px; border:1px solid var(--border); border-radius:8px; background:var(--panel-alt);';
+            const imgHtml = m.snapshot_url
+                ? `<img src="${m.snapshot_url}" alt="${m.cartag_code}" style="width:68px; height:52px; object-fit:cover; border-radius:6px; cursor:zoom-in;">`
+                : `<div style="width:68px; height:52px; border-radius:6px; border:1px dashed var(--border); display:grid; place-items:center; font-size:10px; color:var(--muted);">No Img</div>`;
+            row.innerHTML = `
+                ${imgHtml}
+                <div style="min-width:0;">
+                    <div style="font-weight:700; font-size:12px;">#${idx + 1} ${m.cartag_code} (${m.track_id}) &bull; <span class="pill">${m.vehicle_type}</span> <span class="plate">${m.plate_number}</span></div>
+                    <div style="font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:3px;">Riwayat #${m.video_job_id}: ${m.job_filename}</div>
+                </div>
+                <div style="text-align:right;">
+                    <div style="font-weight:700; font-size:14px; color:${m.is_same_vehicle ? 'var(--accent)' : 'var(--amber)'};">${m.cosine_similarity.toFixed(4)}</div>
+                    <div style="font-size:10px; color:var(--muted);">${m.is_same_vehicle ? 'Mobil Sama' : 'Mirip'}</div>
+                </div>
+            `;
+            if (m.snapshot_url) {
+                row.querySelector('img').onclick = () => openSnapshotModal(m);
+            }
+            box.appendChild(row);
+        });
+    });
 
     el('btnSaveJson').addEventListener('click', () => {
         if (state.currentJob) window.open(state.currentJob.export_json_url, '_blank');
@@ -967,36 +1227,9 @@
         if (state.currentJob) window.open(state.currentJob.export_csv_url, '_blank');
     });
 
-    el('reidSearch').addEventListener('input', (e) => {
-        const q = e.target.value.trim().toLowerCase();
-        const tags = (state.currentJob && state.currentJob.car_tags) ? state.currentJob.car_tags : [];
-        const selA = el('reidSelectA');
-        const selB = el('reidSelectB');
-        const prevA = selA.value;
-        const prevB = selB.value;
-        const filtered = tags.filter((t) =>
-            !q ||
-            t.cartag_code.toLowerCase().includes(q) ||
-            t.plate_number.toLowerCase().includes(q) ||
-            t.vehicle_type.toLowerCase().includes(q) ||
-            t.track_id.toLowerCase().includes(q)
-        );
-        selA.innerHTML = '';
-        selB.innerHTML = '';
-        filtered.forEach((t) => {
-            const label = `${t.cartag_code} • ${t.vehicle_type.toUpperCase()} • ${t.plate_number}`;
-            selA.add(new Option(label, t.id));
-            selB.add(new Option(label, t.id));
-        });
-        if (prevA && [...selA.options].some((o) => o.value === prevA)) selA.value = prevA;
-        if (prevB && [...selB.options].some((o) => o.value === prevB)) selB.value = prevB;
-        else if (filtered.length > 1) selB.selectedIndex = 1;
-        updateReidPreviews();
-    });
-
     el('btnMatchReid').addEventListener('click', async () => {
-        const a = el('reidSelectA').value;
-        const b = el('reidSelectB').value;
+        const a = state.reidAId;
+        const b = state.reidBId;
         if (!a || !b) return;
         const res = await fetch('/api/v1/cartags/match', {
             method: 'POST',

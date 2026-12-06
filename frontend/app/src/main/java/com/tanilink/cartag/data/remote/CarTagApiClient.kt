@@ -5,6 +5,7 @@ import okhttp3.OkHttpClient
 import okhttp3.RequestBody
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Multipart
@@ -33,6 +34,9 @@ interface CarTagApiService {
 
     @DELETE("api/v1/jobs/{id}")
     suspend fun deleteJob(@Path("id") id: Long)
+
+    @POST("api/v1/cartags/search-similar")
+    suspend fun searchSimilar(@Body request: SearchSimilarRequest): SearchSimilarResponse
 }
 
 object CarTagApiClient {

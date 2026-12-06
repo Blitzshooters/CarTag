@@ -115,6 +115,12 @@ class CarTagController extends Controller
             if ($live !== null) {
                 $this->applyAiPayload($job, $live);
                 $job->refresh();
+            } elseif ($job->updated_at && $job->updated_at->lt(now()->subSeconds(15))) {
+                $job->update([
+                    'status' => 'failed',
+                    'error_message' => 'AI GPU Service terputus atau di-restart saat memproses. Silakan proses ulang video.',
+                ]);
+                $job->refresh();
             }
         }
 
@@ -139,9 +145,10 @@ class CarTagController extends Controller
         }
 
         $path = Storage::disk('local')->path($relative);
+        $mime = str_ends_with(strtolower($path), '.webm') ? 'video/webm' : 'video/mp4';
 
         return response()->file($path, [
-            'Content-Type' => 'video/mp4',
+            'Content-Type' => $mime,
             'Accept-Ranges' => 'bytes',
         ]);
     }
@@ -218,6 +225,63 @@ class CarTagController extends Controller
             'cosine_similarity' => $sim,
             'threshold' => $threshold,
             'is_same_vehicle' => $sim >= $threshold,
+        ]);
+    }
+
+    public function searchSimilar(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'car_tag_id' => ['required', 'integer', 'exists:car_tags,id'],
+            'top_k' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'min_cosine' => ['nullable', 'numeric', 'min:-1', 'max:1'],
+        ]);
+
+        $target = CarTag::with('videoJob')->findOrFail($validated['car_tag_id']);
+        $targetEmbedding = $target->reid_embedding ?? [];
+        $topK = (int) ($validated['top_k'] ?? 10);
+        $minCosine = (float) ($validated['min_cosine'] ?? 0.0);
+
+        $matches = CarTag::with('videoJob')
+            ->where('id', '!=', $target->id)
+            ->get()
+            ->map(function (CarTag $candidate) use ($targetEmbedding) {
+                $sim = CarTag::cosineSimilarity($targetEmbedding, $candidate->reid_embedding ?? []);
+                return [
+                    'id' => $candidate->id,
+                    'video_job_id' => $candidate->video_job_id,
+                    'job_filename' => $candidate->videoJob?->original_filename ?? "Job #{$candidate->video_job_id}",
+                    'job_created_at' => $candidate->videoJob?->created_at?->toIso8601String(),
+                    'cartag_code' => $candidate->cartag_code,
+                    'track_id' => $candidate->track_id,
+                    'vehicle_type' => $candidate->vehicle_type,
+                    'vehicle_type_confidence' => $candidate->vehicle_type_confidence,
+                    'plate_number' => $candidate->plate_number,
+                    'plate_confidence' => $candidate->plate_confidence,
+                    'snapshot_url' => $candidate->snapshot_path ? url("/api/v1/cartags/{$candidate->id}/snapshot") : null,
+                    'cosine_similarity' => $sim,
+                    'is_same_vehicle' => $sim >= 0.80,
+                ];
+            })
+            ->filter(fn (array $item) => $item['cosine_similarity'] >= $minCosine)
+            ->sortByDesc('cosine_similarity')
+            ->take($topK)
+            ->values();
+
+        return response()->json([
+            'target' => [
+                'id' => $target->id,
+                'video_job_id' => $target->video_job_id,
+                'job_filename' => $target->videoJob?->original_filename ?? "Job #{$target->video_job_id}",
+                'cartag_code' => $target->cartag_code,
+                'track_id' => $target->track_id,
+                'vehicle_type' => $target->vehicle_type,
+                'plate_number' => $target->plate_number,
+                'snapshot_url' => $target->snapshot_path ? url("/api/v1/cartags/{$target->id}/snapshot") : null,
+            ],
+            'top_k' => $topK,
+            'min_cosine' => $minCosine,
+            'total_matches' => $matches->count(),
+            'matches' => $matches,
         ]);
     }
 
