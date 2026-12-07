@@ -14,6 +14,7 @@ class VideoJob extends Model
         'status',
         'confidence_threshold',
         'detect_fps',
+        'reid_threshold',
         'resolution',
         'fps_input',
         'duration_seconds',
@@ -31,6 +32,7 @@ class VideoJob extends Model
     protected $casts = [
         'confidence_threshold' => 'float',
         'detect_fps' => 'float',
+        'reid_threshold' => 'float',
         'fps_input' => 'float',
         'duration_seconds' => 'float',
         'total_frames' => 'integer',

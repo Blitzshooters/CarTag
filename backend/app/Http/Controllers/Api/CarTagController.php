@@ -54,11 +54,13 @@ class CarTagController extends Controller
             'video' => ['required', 'file', 'mimes:mp4,mov,avi,mkv', 'max:512000'],
             'confidence_threshold' => ['nullable', 'numeric', 'min:0.05', 'max:0.95'],
             'detect_fps' => ['nullable', 'numeric', 'min:1', 'max:120'],
+            'reid_threshold' => ['nullable', 'numeric', 'min:0.50', 'max:0.98'],
         ]);
 
         $file = $request->file('video');
         $threshold = (float) ($validated['confidence_threshold'] ?? 0.50);
         $detectFps = isset($validated['detect_fps']) ? (float) $validated['detect_fps'] : null;
+        $reidThreshold = (float) ($validated['reid_threshold'] ?? 0.80);
 
         $storedRelative = $file->store('cartag/uploads', 'local');
         $absInput = Storage::disk('local')->path($storedRelative);
@@ -69,6 +71,7 @@ class CarTagController extends Controller
             'status' => 'processing',
             'confidence_threshold' => $threshold,
             'detect_fps' => $detectFps,
+            'reid_threshold' => $reidThreshold,
         ]);
 
         $annotatedRelative = "cartag/outputs/job_{$job->id}_annotated.mp4";
@@ -87,6 +90,7 @@ class CarTagController extends Controller
                 snapshotsDir: $snapshotsDir,
                 confidenceThreshold: $threshold,
                 detectFps: $detectFps,
+                reidThreshold: $reidThreshold,
                 callbackUrl: $callbackUrl,
             );
         } catch (\Throwable $e) {
@@ -302,6 +306,32 @@ class CarTagController extends Controller
         return response()->json(['deleted' => true]);
     }
 
+    private function plateRank(string $plate, float $conf): array
+    {
+        if ($plate === '' || $plate === 'Tidak Terbaca') {
+            return [0, 0, 0.0];
+        }
+        $compact = preg_replace('/[^A-Z0-9]/', '', strtoupper($plate)) ?? '';
+        $len = strlen($compact);
+        if ($len < 3) {
+            return [0, 0, 0.0];
+        }
+        if (preg_match('/^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$/', $compact)) {
+            $tier = 3;
+        } elseif (preg_match('/^([A-Z]{1,2}\d{1,4}|\d{1,4}[A-Z]{1,3})$/', $compact)) {
+            $tier = 2;
+        } else {
+            $tier = 1;
+        }
+
+        return [$tier, $len, $conf];
+    }
+
+    private function isBetterPlate(string $newPlate, float $newConf, string $oldPlate, float $oldConf): bool
+    {
+        return $this->plateRank($newPlate, $newConf) > $this->plateRank($oldPlate, $oldConf);
+    }
+
     private function applyAiPayload(VideoJob $job, array $payload): void
     {
         $status = (string) ($payload['status'] ?? $job->status);
@@ -347,20 +377,81 @@ class CarTagController extends Controller
                 ]);
 
                 $job->carTags()->delete();
+
+                $reidThreshold = (float) ($job->reid_threshold ?? 0.80);
+                $historyTags = CarTag::where('video_job_id', '!=', $job->id)
+                    ->orderBy('id')
+                    ->get();
+
+                $maxSeq = 0;
+                foreach ($historyTags as $h) {
+                    if (preg_match('/^CT-(\d+)$/', (string) $h->cartag_code, $m)) {
+                        $maxSeq = max($maxSeq, (int) $m[1]);
+                    }
+                }
+
+                $knownPool = $historyTags->map(fn (CarTag $h) => [
+                    'cartag_code' => $h->cartag_code,
+                    'plate_number' => $h->plate_number,
+                    'plate_confidence' => (float) $h->plate_confidence,
+                    'reid_embedding' => $h->reid_embedding ?? [],
+                ])->all();
+
                 foreach ($payload['car_tags'] ?? [] as $item) {
+                    $emb = $item['reid_embedding'] ?? [];
+                    $bestCode = null;
+                    $bestSim = -1.0;
+                    $bestPlate = null;
+                    $bestPlateConf = 0.0;
+
+                    if (! empty($emb)) {
+                        foreach ($knownPool as $known) {
+                            $sim = CarTag::cosineSimilarity($emb, $known['reid_embedding']);
+                            if ($sim >= $reidThreshold && $sim > $bestSim) {
+                                $bestSim = $sim;
+                                $bestCode = $known['cartag_code'];
+                                $bestPlate = $known['plate_number'];
+                                $bestPlateConf = $known['plate_confidence'];
+                            }
+                        }
+                    }
+
+                    if ($bestCode === null) {
+                        $maxSeq++;
+                        $assignedCode = sprintf('CT-%04d', $maxSeq);
+                    } else {
+                        $assignedCode = $bestCode;
+                    }
+
+                    $plateNumber = $item['plate_number'] ?? 'Tidak Terbaca';
+                    $plateConf = (float) ($item['plate_confidence'] ?? 0);
+                    if ($bestPlate !== null && $this->isBetterPlate($bestPlate, $bestPlateConf, $plateNumber, $plateConf)) {
+                        $plateNumber = $bestPlate;
+                        $plateConf = $bestPlateConf;
+                    }
+
                     $job->carTags()->create([
-                        'cartag_code' => $item['cartag_code'],
+                        'cartag_code' => $assignedCode,
                         'track_id' => $item['track_id'],
                         'vehicle_type' => $item['vehicle_type'] ?? 'unknown',
                         'vehicle_type_confidence' => $item['vehicle_type_confidence'] ?? 0,
-                        'plate_number' => $item['plate_number'] ?? 'Tidak Terbaca',
-                        'plate_confidence' => $item['plate_confidence'] ?? 0,
-                        'reid_embedding' => $item['reid_embedding'] ?? [],
+                        'plate_number' => $plateNumber,
+                        'plate_confidence' => $plateConf,
+                        'reid_embedding' => $emb,
                         'first_frame' => $item['first_frame'] ?? 0,
                         'last_frame' => $item['last_frame'] ?? 0,
                         'bbox' => $item['bbox'] ?? [],
                         'snapshot_path' => $item['snapshot_path'] ?? null,
                     ]);
+
+                    if ($bestCode === null) {
+                        $knownPool[] = [
+                            'cartag_code' => $assignedCode,
+                            'plate_number' => $plateNumber,
+                            'plate_confidence' => $plateConf,
+                            'reid_embedding' => $emb,
+                        ];
+                    }
                 }
             });
         }
@@ -374,6 +465,7 @@ class CarTagController extends Controller
             'status' => $job->status,
             'confidence_threshold' => $job->confidence_threshold,
             'detect_fps' => $job->detect_fps,
+            'reid_threshold' => $job->reid_threshold,
             'resolution' => $job->resolution,
             'fps_input' => $job->fps_input,
             'duration_seconds' => $job->duration_seconds,

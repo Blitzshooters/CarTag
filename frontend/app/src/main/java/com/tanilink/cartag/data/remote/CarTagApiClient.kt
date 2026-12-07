@@ -26,7 +26,8 @@ interface CarTagApiService {
     suspend fun uploadVideo(
         @Part video: MultipartBody.Part,
         @Part("confidence_threshold") confidenceThreshold: RequestBody,
-        @Part("detect_fps") detectFps: RequestBody
+        @Part("detect_fps") detectFps: RequestBody,
+        @Part("reid_threshold") reidThreshold: RequestBody
     ): JobResponse
 
     @GET("api/v1/jobs/{id}")

@@ -43,6 +43,7 @@ data class CarTagUiState(
     val confidenceThreshold: Float = 0.50f,
     val maxVideoFps: Int = 30,
     val detectFps: Int = 30,
+    val reidThreshold: Float = 0.80f,
     val isProcessing: Boolean = false,
     val isRefreshing: Boolean = false,
     val statusText: String = "Siap menerima rekaman video",
@@ -256,6 +257,10 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(detectFps = fps.coerceIn(1, maxFps)) }
     }
 
+    fun setReidThreshold(value: Float) {
+        _uiState.update { it.copy(reidThreshold = value.coerceIn(0.50f, 0.98f)) }
+    }
+
     fun processSelectedVideo() {
         val uri = _uiState.value.selectedVideoUri ?: return
         val ctx = getApplication<Application>()
@@ -284,8 +289,12 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                     .toRequestBody("text/plain".toMediaType())
                 val detectFpsPart = _uiState.value.detectFps.toString()
                     .toRequestBody("text/plain".toMediaType())
+                val reidThreshPart = String.format("%.2f", _uiState.value.reidThreshold)
+                    .toRequestBody("text/plain".toMediaType())
 
-                val resp = withContext(Dispatchers.IO) { api.uploadVideo(part, confPart, detectFpsPart) }
+                val resp = withContext(Dispatchers.IO) {
+                    api.uploadVideo(part, confPart, detectFpsPart, reidThreshPart)
+                }
                 tempFile.delete()
 
                 _uiState.update {

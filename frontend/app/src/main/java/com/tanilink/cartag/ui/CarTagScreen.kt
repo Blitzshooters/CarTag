@@ -456,6 +456,7 @@ fun CarTagApp(
                     onPickFile = { videoPicker.launch("video/*") },
                     onConfidenceChange = vm::setConfidence,
                     onDetectFpsChange = vm::setDetectFps,
+                    onReidThresholdChange = vm::setReidThreshold,
                     onProcess = vm::processSelectedVideo
                 )
 
@@ -556,6 +557,7 @@ private fun DetectAndPreviewScreen(
     onPickFile: () -> Unit,
     onConfidenceChange: (Float) -> Unit,
     onDetectFpsChange: (Int) -> Unit,
+    onReidThresholdChange: (Float) -> Unit,
     onProcess: () -> Unit
 ) {
     val job = state.currentJob
@@ -634,6 +636,18 @@ private fun DetectAndPreviewScreen(
                     onValueChange = { onDetectFpsChange(kotlin.math.round(it).toInt()) },
                     valueRange = 1f..state.maxVideoFps.toFloat().coerceAtLeast(1f),
                     steps = (state.maxVideoFps - 2).coerceAtLeast(0)
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Ambang Re-ID Otomatis (Cosine): ${"%.2f".format(state.reidThreshold)}",
+                    color = colors.secondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Slider(
+                    value = state.reidThreshold,
+                    onValueChange = onReidThresholdChange,
+                    valueRange = 0.50f..0.95f
                 )
             }
         }

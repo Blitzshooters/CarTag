@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -140,6 +141,26 @@ class CarTagID:
             return 0.0
         return round(float(np.dot(a, b) / denom), 4)
 
+    @staticmethod
+    def plate_rank(plate: str, conf: float) -> tuple[int, int, float]:
+        """Rank Indonesian plate completeness: (pattern_tier, char_length, confidence)."""
+        if not plate or plate == "Tidak Terbaca":
+            return (0, 0, 0.0)
+        compact = re.sub(r"[^A-Z0-9]", "", plate.upper())
+        if len(compact) < 3:
+            return (0, 0, 0.0)
+        if re.match(r"^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$", compact):
+            tier = 3
+        elif re.match(r"^([A-Z]{1,2}\d{1,4}|\d{1,4}[A-Z]{1,3})$", compact):
+            tier = 2
+        else:
+            tier = 1
+        return (tier, len(compact), float(conf))
+
+    @classmethod
+    def is_better_plate(cls, new_plate: str, new_conf: float, old_plate: str, old_conf: float) -> bool:
+        return cls.plate_rank(new_plate, new_conf) > cls.plate_rank(old_plate, old_conf)
+
 
 class CarDetector:
     """Detects and tracks car bodies using YOLO26n COCO (classes=[2] only)."""
@@ -247,11 +268,11 @@ class CarClassifier:
                 pooled.append(F.normalize(g, p=2, dim=1) * 0.5)
 
         small = F.adaptive_avg_pool2d(tensor, (4, 4))
-        small_centered = (small - small.mean(dim=(2, 3), keepdim=True)).flatten(1)
-        mean_rgb = (tensor.mean(dim=(2, 3)) - 0.5) * 2.0
-        color_feat = F.normalize(torch.cat([small_centered, mean_rgb], dim=1), p=2, dim=1) * 0.9
+        small_centered = F.normalize((small - small.mean(dim=(2, 3), keepdim=True)).flatten(1), p=2, dim=1) * 0.5
+        mean_rgb = F.normalize((tensor.mean(dim=(2, 3)) - 0.5) * 2.0, p=2, dim=1) * 0.9
+        pooled_norm = [p * 0.8 for p in pooled]  # 0.5 * 0.8 = 0.40
 
-        feat = torch.cat([*pooled, color_feat], dim=1)
+        feat = torch.cat([*pooled_norm, small_centered, mean_rgb], dim=1)
         feat = F.normalize(feat, p=2, dim=1).squeeze(0)
         return [round(float(x), 5) for x in feat.cpu().tolist()]
 
@@ -409,6 +430,58 @@ class CarPipeline:
         }
 
     @staticmethod
+    def _bbox_iou(box_a: list[int], box_b: list[int]) -> float:
+        if len(box_a) != 4 or len(box_b) != 4:
+            return 0.0
+        ix1 = max(box_a[0], box_b[0])
+        iy1 = max(box_a[1], box_b[1])
+        ix2 = min(box_a[2], box_b[2])
+        iy2 = min(box_a[3], box_b[3])
+        iw = max(0, ix2 - ix1)
+        ih = max(0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0:
+            return 0.0
+        area_a = max(0, box_a[2] - box_a[0]) * max(0, box_a[3] - box_a[1])
+        area_b = max(0, box_b[2] - box_b[0]) * max(0, box_b[3] - box_b[1])
+        union = area_a + area_b - inter
+        return inter / union if union > 0 else 0.0
+
+    def _consolidate_tracks(self, tracks: dict[str, CarTagID], reid_threshold: float) -> list[CarTagID]:
+        """Merge duplicate or fragmented tracks whose final Re-ID embeddings exceed reid_threshold."""
+        ordered = sorted(tracks.values(), key=lambda c: (c.first_frame, c.last_frame))
+        merged: list[CarTagID] = []
+
+        for cand in ordered:
+            best_master: CarTagID | None = None
+            best_sim = -1.0
+            for master in merged:
+                time_disjoint = cand.first_frame > master.last_frame or master.first_frame > cand.last_frame
+                spatial_overlap = self._bbox_iou(cand.bbox, master.bbox) >= 0.15
+                if not (time_disjoint or spatial_overlap):
+                    continue
+                sim = CarTagID.cocokkan(cand.reid_embedding, master.reid_embedding)
+                if sim >= reid_threshold and sim > best_sim:
+                    best_sim = sim
+                    best_master = master
+
+            if best_master is not None:
+                best_master.first_frame = min(best_master.first_frame, cand.first_frame)
+                best_master.last_frame = max(best_master.last_frame, cand.last_frame)
+                if cand.vehicle_type_confidence > best_master.vehicle_type_confidence and cand.vehicle_type != "unknown":
+                    best_master.vehicle_type = cand.vehicle_type
+                    best_master.vehicle_type_confidence = cand.vehicle_type_confidence
+                if CarTagID.is_better_plate(cand.plate_number, cand.plate_confidence, best_master.plate_number, best_master.plate_confidence):
+                    best_master.plate_number = cand.plate_number
+                    best_master.plate_confidence = cand.plate_confidence
+            else:
+                merged.append(cand)
+
+        for idx, item in enumerate(merged, start=1):
+            item.cartag_code = f"CT-{idx:04d}"
+        return merged
+
+    @staticmethod
     def _create_video_writer(output_path: Path, width: int, height: int, fps: float) -> Any:
         if output_path.suffix.lower() == ".mp4":
             return FfmpegGpuVideoWriter(output_path, width, height, fps)
@@ -428,6 +501,7 @@ class CarPipeline:
         snapshots_dir: Path,
         confidence_threshold: float = 0.50,
         detect_fps: float | None = None,
+        reid_threshold: float = 0.80,
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         meta = self.validate_video(video_path)
@@ -450,6 +524,7 @@ class CarPipeline:
         writer = self._create_video_writer(output_video_path, width, height, fps_in)
 
         tracks: dict[str, CarTagID] = {}
+        track_alias: dict[str, str] = {}
         stage_totals = {
             "deteksi_mobil_ms": 0.0,
             "klasifikasi_ms": 0.0,
@@ -496,8 +571,9 @@ class CarPipeline:
                 t1 = time.perf_counter()
                 stage_totals["deteksi_mobil_ms"] += (t1 - t0) * 1000.0
 
+                active_canonical_tids: set[str] = set()
                 for det in detections:
-                    tid = det["track_id"]
+                    raw_tid = det["track_id"]
                     x1, y1, x2, y2 = det["bbox"]
                     x1c, y1c = max(0, x1), max(0, y1)
                     x2c, y2c = min(width, x2), min(height, y2)
@@ -506,14 +582,41 @@ class CarPipeline:
 
                     car_crop = clean_frame[y1c:y2c, x1c:x2c]
 
-                    if tid not in tracks:
-                        tracks[tid] = CarTagID(
-                            cartag_code=f"CT-{len(tracks) + 1:04d}",
-                            track_id=tid,
-                            first_frame=processed_frames,
-                            last_frame=processed_frames,
-                            bbox=[x1c, y1c, x2c, y2c],
-                        )
+                    # Resolve canonical track ID via Re-ID re-association when a new tracker ID appears
+                    precomputed_emb: list[float] | None = None
+                    if raw_tid in track_alias:
+                        tid = track_alias[raw_tid]
+                    else:
+                        tr_init0 = time.perf_counter()
+                        precomputed_emb = self.car_classifier.embed(car_crop)
+                        stage_totals["reid_ms"] += (time.perf_counter() - tr_init0) * 1000.0
+
+                        best_tid: str | None = None
+                        best_sim = -1.0
+                        cur_box = [x1c, y1c, x2c, y2c]
+                        for cand_tid, cand in tracks.items():
+                            is_same_frame = cand_tid in active_canonical_tids or cand.last_frame >= processed_frames
+                            if is_same_frame and self._bbox_iou(cur_box, cand.bbox) < 0.35:
+                                continue
+                            sim = CarTagID.cocokkan(precomputed_emb, cand.reid_embedding)
+                            if sim >= reid_threshold and sim > best_sim:
+                                best_sim = sim
+                                best_tid = cand_tid
+
+                        if best_tid is not None:
+                            tid = best_tid
+                        else:
+                            tid = raw_tid
+                            tracks[tid] = CarTagID(
+                                cartag_code=f"CT-{len(tracks) + 1:04d}",
+                                track_id=tid,
+                                first_frame=processed_frames,
+                                last_frame=processed_frames,
+                                bbox=[x1c, y1c, x2c, y2c],
+                            )
+                        track_alias[raw_tid] = tid
+
+                    active_canonical_tids.add(tid)
                     entry = tracks[tid]
                     entry.last_frame = processed_frames
                     entry.bbox = [x1c, y1c, x2c, y2c]
@@ -537,10 +640,13 @@ class CarPipeline:
                             entry.vehicle_type_confidence = vconf
 
                         # 3. Re-ID embedding extraction (GPU)
-                        tr0 = time.perf_counter()
-                        emb = self.car_classifier.embed(car_crop)
-                        tr1 = time.perf_counter()
-                        stage_totals["reid_ms"] += (tr1 - tr0) * 1000.0
+                        if precomputed_emb is not None:
+                            emb = precomputed_emb
+                        else:
+                            tr0 = time.perf_counter()
+                            emb = self.car_classifier.embed(car_crop)
+                            tr1 = time.perf_counter()
+                            stage_totals["reid_ms"] += (tr1 - tr0) * 1000.0
                         if not entry.reid_embedding:
                             entry.reid_embedding = emb
                         else:
@@ -563,8 +669,23 @@ class CarPipeline:
                                 x1c + pbox[2],
                                 y1c + pbox[3],
                             ]
+                            # Ignore plate if its center lies inside a closer/overlapping front vehicle box
+                            pcx = (plate_box_abs[0] + plate_box_abs[2]) * 0.5
+                            pcy = (plate_box_abs[1] + plate_box_abs[3]) * 0.5
+                            stolen_from_front = False
+                            for other in detections:
+                                if other["track_id"] == raw_tid:
+                                    continue
+                                ox1, oy1, ox2, oy2 = other["bbox"]
+                                if ox1 <= pcx <= ox2 and oy1 <= pcy <= oy2 and oy2 > y2c + 15:
+                                    stolen_from_front = True
+                                    break
+                            if stolen_from_front:
+                                plate_box_abs = None
+                                plate_txt = ""
+                                plate_conf = 0.0
 
-                        if plate_txt and len(plate_txt) >= 3 and plate_conf >= entry.plate_confidence:
+                        if plate_txt and len(plate_txt) >= 3 and CarTagID.is_better_plate(plate_txt, plate_conf, entry.plate_number, entry.plate_confidence):
                             entry.plate_number = plate_txt
                             entry.plate_confidence = plate_conf
 
@@ -622,6 +743,7 @@ class CarPipeline:
             k: round(v / max(processed_frames, 1), 2) for k, v in stage_totals.items()
         }
 
+        consolidated = self._consolidate_tracks(tracks, reid_threshold)
         car_tags = [
             {
                 "cartag_code": c.cartag_code,
@@ -636,7 +758,7 @@ class CarPipeline:
                 "bbox": c.bbox,
                 "snapshot_path": c.snapshot_path,
             }
-            for c in tracks.values()
+            for c in consolidated
         ]
 
         return {

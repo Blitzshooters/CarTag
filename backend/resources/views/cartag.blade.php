@@ -531,6 +531,11 @@
             <input type="range" id="detectFpsSlider" min="1" max="30" step="1" value="30">
         </div>
 
+        <div>
+            <label>Ambang Re-ID (Cosine): <span id="reidThreshLabel" style="color:var(--info)">0.80</span></label>
+            <input type="range" id="reidThreshSlider" min="0.50" max="0.95" step="0.05" value="0.80">
+        </div>
+
         <button type="button" class="btn btn-primary" id="btnProcess" disabled>Proses Video (GPU)</button>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
@@ -721,6 +726,7 @@
         confidence: 0.50,
         maxVideoFps: 30,
         detectFps: 30,
+        reidThreshold: 0.80,
         currentJob: null,
         allHistoryJobs: [],
         reidAId: null,
@@ -832,6 +838,10 @@
         state.detectFps = parseInt(e.target.value, 10) || 1;
         el('detectFpsLabel').textContent = state.detectFps;
     });
+    el('reidThreshSlider').addEventListener('input', (e) => {
+        state.reidThreshold = parseFloat(e.target.value) || 0.80;
+        el('reidThreshLabel').textContent = state.reidThreshold.toFixed(2);
+    });
 
     function probeVideoFps(file) {
         const probeVid = document.createElement('video');
@@ -904,6 +914,7 @@
         form.append('video', state.selectedFile);
         form.append('confidence_threshold', state.confidence.toFixed(2));
         form.append('detect_fps', String(state.detectFps));
+        form.append('reid_threshold', state.reidThreshold.toFixed(2));
 
         try {
             const res = await fetch('/api/v1/jobs', { method: 'POST', body: form });

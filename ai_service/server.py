@@ -55,6 +55,7 @@ class ProcessRequest(BaseModel):
     snapshots_dir: str
     confidence_threshold: float = Field(default=0.50, ge=0.05, le=0.95)
     detect_fps: float | None = Field(default=None, ge=1.0, le=120.0)
+    reid_threshold: float = Field(default=0.80, ge=0.50, le=0.98)
     callback_url: str | None = None
 
 
@@ -97,6 +98,7 @@ def _run_job(req: ProcessRequest) -> None:
             snapshots_dir=Path(req.snapshots_dir),
             confidence_threshold=req.confidence_threshold,
             detect_fps=req.detect_fps,
+            reid_threshold=req.reid_threshold,
             progress_cb=on_progress,
         )
         final_payload = {"status": "completed", **result}
