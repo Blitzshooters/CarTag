@@ -12,6 +12,7 @@ Implements the OOAD architecture from BAB III:
 from __future__ import annotations
 
 import base64
+import difflib
 import json
 import os
 import re
@@ -128,6 +129,9 @@ class CarTagID:
     last_frame: int = 0
     bbox: list[int] = field(default_factory=list)
     snapshot_path: str | None = None
+    last_plate_rel_box: tuple[float, float, float, float] | None = None
+    last_plate_frame: int = -1
+    best_snapshot_score: float = -1.0
 
     @staticmethod
     def cocokkan(emb_a: list[float], emb_b: list[float]) -> float:
@@ -147,9 +151,11 @@ class CarTagID:
         if not plate or plate == "Tidak Terbaca":
             return (0, 0, 0.0)
         compact = re.sub(r"[^A-Z0-9]", "", plate.upper())
-        if len(compact) < 3:
+        if len(compact) < 3 or not (re.search(r"[A-Z]", compact) and re.search(r"\d", compact)):
             return (0, 0, 0.0)
         if re.match(r"^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$", compact):
+            tier = 4
+        elif re.match(r"^[A-Z]{1,2}\d{5}[A-Z]{1,3}$", compact):
             tier = 3
         elif re.match(r"^([A-Z]{1,2}\d{1,4}|\d{1,4}[A-Z]{1,3})$", compact):
             tier = 2
@@ -160,6 +166,19 @@ class CarTagID:
     @classmethod
     def is_better_plate(cls, new_plate: str, new_conf: float, old_plate: str, old_conf: float) -> bool:
         return cls.plate_rank(new_plate, new_conf) > cls.plate_rank(old_plate, old_conf)
+
+    @staticmethod
+    def plates_clearly_different(plate_a: str, plate_b: str) -> bool:
+        """Return True when two valid plates clearly belong to different vehicles (not partial/typo)."""
+        if not plate_a or not plate_b or plate_a == "Tidak Terbaca" or plate_b == "Tidak Terbaca":
+            return False
+        a = re.sub(r"[^A-Z0-9]", "", plate_a.upper())
+        b = re.sub(r"[^A-Z0-9]", "", plate_b.upper())
+        if len(a) < 4 or len(b) < 4:
+            return False
+        if a in b or b in a:
+            return False
+        return difflib.SequenceMatcher(None, a, b).ratio() < 0.60
 
 
 class CarDetector:
@@ -177,6 +196,7 @@ class CarDetector:
             classes=self.target_classes,
             conf=conf,
             device=self.device,
+            quantize="fp16",
             verbose=False,
         )
         detections: list[dict[str, Any]] = []
@@ -204,19 +224,35 @@ class CarDetector:
 class CarClassifier:
     """Classifies cropped car bodies into 5 vehicle types and extracts GPU Re-ID embeddings."""
 
-    def __init__(self, weights_path: Path, device: int = 0) -> None:
+    def __init__(
+        self,
+        weights_path: Path,
+        device: int = 0,
+        rejection_threshold: float | None = None,
+    ) -> None:
         self.model = YOLO(str(weights_path))
         self.device = device
         self.torch_device = torch.device(f"cuda:{device}")
         self.model.model.to(self.torch_device).eval()
         self.class_names: dict[int, str] = self.model.names
         self._detect_head = list(self.model.model.model.children())[-1]
+        env_thresh = float(os.getenv("CARTAG_TYPE_REJECTION_THRESHOLD", "0.50"))
+        self.rejection_threshold = max(0.0, min(0.95, env_thresh if rejection_threshold is None else rejection_threshold))
+
+    def _apply_rejection(self, label: str, conf: float, margin: float | None = None) -> tuple[str, float]:
+        """Reject low-confidence or ambiguous vehicle type predictions without adding an extra training class."""
+        if conf < self.rejection_threshold:
+            return "UNKNOWN", round(conf, 4)
+        if margin is not None and conf < 0.65 and margin < 0.10:
+            return "UNKNOWN", round(conf, 4)
+        return label, round(conf, 4)
 
     def classify(self, car_crop: np.ndarray) -> tuple[str, float]:
         results = self.model.predict(
             car_crop,
             conf=0.20,
             device=self.device,
+            quantize="fp16",
             verbose=False,
         )
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
@@ -224,7 +260,13 @@ class CarClassifier:
             if results and getattr(results[0], "probs", None) is not None:
                 probs = results[0].probs
                 top_idx = int(probs.top1)
-                return str(self.class_names.get(top_idx, "unknown")).upper(), float(probs.top1conf)
+                top1_conf = float(probs.top1conf)
+                margin = None
+                top5_conf = getattr(probs, "top5conf", None)
+                if top5_conf is not None and len(top5_conf) >= 2:
+                    margin = float(top5_conf[0]) - float(top5_conf[1])
+                label = str(self.class_names.get(top_idx, "unknown")).upper()
+                return self._apply_rejection(label, top1_conf, margin=margin)
             return "UNKNOWN", 0.0
 
         boxes = results[0].boxes
@@ -232,19 +274,21 @@ class CarClassifier:
         cls_id = int(boxes.cls[best_idx].item())
         conf = float(boxes.conf[best_idx].item())
         label = str(self.class_names.get(cls_id, "unknown")).upper()
-        return label, round(conf, 4)
+        return self._apply_rejection(label, conf)
 
     def embed(self, car_crop: np.ndarray) -> list[float]:
         """Extract a zero-centered YOLO26n backbone + spatial color Re-ID embedding on GPU."""
         resized = cv2.resize(car_crop, (224, 224))
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        tensor = (
+        model_dtype = next(self.model.model.parameters()).dtype
+        tensor_f32 = (
             torch.from_numpy(rgb)
             .to(self.torch_device, dtype=torch.float32)
             .permute(2, 0, 1)
             .unsqueeze(0)
             / 255.0
         )
+        tensor = tensor_f32.to(dtype=model_dtype) if model_dtype != torch.float32 else tensor_f32
 
         captured: list[Any] = []
 
@@ -263,13 +307,13 @@ class CarClassifier:
         head_in = captured[0] if captured else None
         if isinstance(head_in, (list, tuple)) and len(head_in) >= 2:
             for f in head_in[1:]:
-                g = F.adaptive_avg_pool2d(f, 1).flatten(1)
+                g = F.adaptive_avg_pool2d(f.float(), 1).flatten(1)
                 g = g - g.mean(dim=1, keepdim=True)
                 pooled.append(F.normalize(g, p=2, dim=1) * 0.5)
 
-        small = F.adaptive_avg_pool2d(tensor, (4, 4))
+        small = F.adaptive_avg_pool2d(tensor_f32, (4, 4))
         small_centered = F.normalize((small - small.mean(dim=(2, 3), keepdim=True)).flatten(1), p=2, dim=1) * 0.5
-        mean_rgb = F.normalize((tensor.mean(dim=(2, 3)) - 0.5) * 2.0, p=2, dim=1) * 0.9
+        mean_rgb = F.normalize((tensor_f32.mean(dim=(2, 3)) - 0.5) * 2.0, p=2, dim=1) * 0.9
         pooled_norm = [p * 0.8 for p in pooled]  # 0.5 * 0.8 = 0.40
 
         feat = torch.cat([*pooled_norm, small_centered, mean_rgb], dim=1)
@@ -290,6 +334,7 @@ class PlateRecognizer:
             car_crop,
             conf=0.25,
             device=self.device,
+            quantize="fp16",
             verbose=False,
         )
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
@@ -388,6 +433,8 @@ class CarPipeline:
 
         self.device = 0
         self.gpu_name = torch.cuda.get_device_name(0)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
         coco_weights = MODELS_DIR / "yolo26n_coco.pt"
         car_weights = MODELS_DIR / "yolo26n_kendaraan_best.pt"
@@ -401,6 +448,16 @@ class CarPipeline:
         self.car_detector = CarDetector(coco_weights, device=self.device)
         self.car_classifier = CarClassifier(car_weights, device=self.device)
         self.plate_recognizer = PlateRecognizer(plate_weights, self.ocr_worker, device=self.device)
+        self._warmup_gpu()
+
+    def _warmup_gpu(self) -> None:
+        """Warm up CUDA/cuDNN FP16 kernels at startup to avoid first-frame latency spikes."""
+        dummy_frame = np.zeros((640, 640, 3), dtype=np.uint8)
+        dummy_crop = np.zeros((224, 224, 3), dtype=np.uint8)
+        self.car_detector.model.predict(dummy_frame, conf=0.5, device=self.device, quantize="fp16", verbose=False)
+        self.car_classifier.classify(dummy_crop)
+        self.car_classifier.embed(dummy_crop)
+        self.plate_recognizer.model.predict(dummy_crop, conf=0.25, device=self.device, quantize="fp16", verbose=False)
 
     @staticmethod
     def validate_video(video_path: Path) -> dict[str, Any]:
@@ -460,6 +517,12 @@ class CarPipeline:
                 spatial_overlap = self._bbox_iou(cand.bbox, master.bbox) >= 0.15
                 if not (time_disjoint or spatial_overlap):
                     continue
+                if (
+                    cand.plate_confidence >= 0.55
+                    and master.plate_confidence >= 0.55
+                    and CarTagID.plates_clearly_different(cand.plate_number, master.plate_number)
+                ):
+                    continue
                 sim = CarTagID.cocokkan(cand.reid_embedding, master.reid_embedding)
                 if sim >= reid_threshold and sim > best_sim:
                     best_sim = sim
@@ -474,12 +537,29 @@ class CarPipeline:
                 if CarTagID.is_better_plate(cand.plate_number, cand.plate_confidence, best_master.plate_number, best_master.plate_confidence):
                     best_master.plate_number = cand.plate_number
                     best_master.plate_confidence = cand.plate_confidence
+                if cand.snapshot_path and cand.best_snapshot_score > best_master.best_snapshot_score:
+                    best_master.snapshot_path = cand.snapshot_path
+                    best_master.best_snapshot_score = cand.best_snapshot_score
             else:
                 merged.append(cand)
 
         for idx, item in enumerate(merged, start=1):
             item.cartag_code = f"CT-{idx:04d}"
         return merged
+
+    @staticmethod
+    def _snapshot_quality(car_crop: np.ndarray, plate_conf: float = 0.0) -> float:
+        """Score crop clarity using sharpness (Laplacian variance), size, and plate confidence."""
+        h, w = car_crop.shape[:2]
+        area = float(h * w)
+        if area <= 0:
+            return 0.0
+        gray = cv2.cvtColor(car_crop, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        size_score = min(area / 500.0, 400.0)
+        sharp_score = min(sharpness, 800.0) * 0.5
+        plate_bonus = float(plate_conf) * 150.0 if plate_conf > 0 else 0.0
+        return round(sharp_score + size_score + plate_bonus, 2)
 
     @staticmethod
     def _create_video_writer(output_path: Path, width: int, height: int, fps: float) -> Any:
@@ -525,6 +605,7 @@ class CarPipeline:
 
         tracks: dict[str, CarTagID] = {}
         track_alias: dict[str, str] = {}
+        reassociated_from: dict[str, tuple[str, list[float], str]] = {}
         stage_totals = {
             "deteksi_mobil_ms": 0.0,
             "klasifikasi_ms": 0.0,
@@ -605,6 +686,11 @@ class CarPipeline:
 
                         if best_tid is not None:
                             tid = best_tid
+                            reassociated_from[raw_tid] = (
+                                best_tid,
+                                list(tracks[best_tid].reid_embedding),
+                                tracks[best_tid].plate_number,
+                            )
                         else:
                             tid = raw_tid
                             tracks[tid] = CarTagID(
@@ -621,10 +707,12 @@ class CarPipeline:
                     entry.last_frame = processed_frames
                     entry.bbox = [x1c, y1c, x2c, y2c]
 
-                    # Run classification/Re-ID/OCR every frame if unknown, or every 5 frames to boost FPS
+                    # Run classification/Re-ID/OCR on first frame, every 3 frames until type+complete plate found, else every 5 frames
+                    plate_tier = CarTagID.plate_rank(entry.plate_number, entry.plate_confidence)[0]
+                    is_incomplete = entry.vehicle_type == "unknown" or plate_tier < 4
                     should_analyze = (
-                        entry.vehicle_type == "unknown"
-                        or entry.plate_number == "Tidak Terbaca"
+                        entry.snapshot_path is None
+                        or (is_incomplete and (processed_frames - entry.first_frame) % 3 == 0)
                         or processed_frames % 5 == 0
                     )
 
@@ -635,9 +723,6 @@ class CarPipeline:
                         vtype, vconf = self.car_classifier.classify(car_crop)
                         tc1 = time.perf_counter()
                         stage_totals["klasifikasi_ms"] += (tc1 - tc0) * 1000.0
-                        if vconf >= entry.vehicle_type_confidence and vtype != "UNKNOWN":
-                            entry.vehicle_type = vtype
-                            entry.vehicle_type_confidence = vconf
 
                         # 3. Re-ID embedding extraction (GPU)
                         if precomputed_emb is not None:
@@ -647,14 +732,6 @@ class CarPipeline:
                             emb = self.car_classifier.embed(car_crop)
                             tr1 = time.perf_counter()
                             stage_totals["reid_ms"] += (tr1 - tr0) * 1000.0
-                        if not entry.reid_embedding:
-                            entry.reid_embedding = emb
-                        else:
-                            # Running average + L2 renorm
-                            merged = np.asarray(entry.reid_embedding) * 0.7 + np.asarray(emb) * 0.3
-                            norm = float(np.linalg.norm(merged))
-                            if norm > 1e-8:
-                                entry.reid_embedding = [round(float(v), 5) for v in (merged / norm)]
 
                         # 4. License plate detection (YOLO26n GPU) + PaddleOCR (GPU)
                         tp0 = time.perf_counter()
@@ -685,15 +762,97 @@ class CarPipeline:
                                 plate_txt = ""
                                 plate_conf = 0.0
 
-                        if plate_txt and len(plate_txt) >= 3 and CarTagID.is_better_plate(plate_txt, plate_conf, entry.plate_number, entry.plate_confidence):
-                            entry.plate_number = plate_txt
-                            entry.plate_confidence = plate_conf
+                        # Verify re-associated tracks as car approaches: split if cosine diverges or plate clearly differs
+                        allow_entry_update = True
+                        if raw_tid in reassociated_from:
+                            _anc_tid, anc_emb, anc_plate = reassociated_from[raw_tid]
+                            anc_sim = CarTagID.cocokkan(emb, anc_emb) if anc_emb else 1.0
+                            cos_diverged = bool(anc_emb and anc_sim < max(0.55, reid_threshold - 0.12))
+                            plate_diverged = bool(
+                                plate_txt
+                                and plate_conf >= 0.55
+                                and CarTagID.plates_clearly_different(plate_txt, anc_plate)
+                            )
+                            if cos_diverged or plate_diverged:
+                                new_tid = raw_tid if raw_tid not in tracks else f"{raw_tid}_s{processed_frames}"
+                                active_canonical_tids.discard(tid)
+                                new_entry = CarTagID(
+                                    cartag_code=f"CT-{len(tracks) + 1:04d}",
+                                    track_id=new_tid,
+                                    first_frame=processed_frames,
+                                    last_frame=processed_frames,
+                                    bbox=[x1c, y1c, x2c, y2c],
+                                )
+                                tracks[new_tid] = new_entry
+                                track_alias[raw_tid] = new_tid
+                                reassociated_from.pop(raw_tid, None)
+                                tid = new_tid
+                                entry = new_entry
+                                active_canonical_tids.add(tid)
+                            elif anc_emb and anc_sim < reid_threshold:
+                                # Borderline similarity: avoid polluting original track until confirmed
+                                allow_entry_update = False
+                        elif (
+                            entry.plate_confidence >= 0.65
+                            and plate_conf >= 0.72
+                            and CarTagID.plates_clearly_different(plate_txt, entry.plate_number)
+                        ):
+                            # Guard established track from being overwritten by another vehicle's plate
+                            allow_entry_update = False
 
-                    # Save snapshot once we have a good crop
-                    if entry.snapshot_path is None:
-                        snap_file = snapshots_dir / f"{entry.cartag_code}_{tid}.jpg"
-                        cv2.imwrite(str(snap_file), car_crop)
-                        entry.snapshot_path = str(snap_file)
+                        if allow_entry_update:
+                            if vconf >= entry.vehicle_type_confidence and vtype != "UNKNOWN":
+                                entry.vehicle_type = vtype
+                                entry.vehicle_type_confidence = vconf
+                            if not entry.reid_embedding:
+                                entry.reid_embedding = emb
+                            else:
+                                merged = np.asarray(entry.reid_embedding) * 0.7 + np.asarray(emb) * 0.3
+                                norm = float(np.linalg.norm(merged))
+                                if norm > 1e-8:
+                                    entry.reid_embedding = [round(float(v), 5) for v in (merged / norm)]
+                            if (
+                                plate_txt
+                                and CarTagID.plate_rank(plate_txt, plate_conf)[0] > 0
+                                and CarTagID.is_better_plate(plate_txt, plate_conf, entry.plate_number, entry.plate_confidence)
+                            ):
+                                entry.plate_number = plate_txt
+                                entry.plate_confidence = plate_conf
+
+                        if plate_box_abs is not None:
+                            cw = max(1, x2c - x1c)
+                            ch = max(1, y2c - y1c)
+                            entry.last_plate_rel_box = (
+                                (plate_box_abs[0] - x1c) / cw,
+                                (plate_box_abs[1] - y1c) / ch,
+                                (plate_box_abs[2] - x1c) / cw,
+                                (plate_box_abs[3] - y1c) / ch,
+                            )
+                            entry.last_plate_frame = processed_frames
+                        else:
+                            entry.last_plate_rel_box = None
+                    elif entry.last_plate_rel_box is not None and (processed_frames - entry.last_plate_frame) <= 6:
+                        cw = max(1, x2c - x1c)
+                        ch = max(1, y2c - y1c)
+                        rx1, ry1, rx2, ry2 = entry.last_plate_rel_box
+                        plate_box_abs = [
+                            int(round(x1c + rx1 * cw)),
+                            int(round(y1c + ry1 * ch)),
+                            int(round(x1c + rx2 * cw)),
+                            int(round(y1c + ry2 * ch)),
+                        ]
+
+                    # Save or upgrade snapshot only on analyzed/initial frames to avoid per-frame CPU Laplacian overhead
+                    if entry.snapshot_path is None or should_analyze:
+                        snap_score = self._snapshot_quality(
+                            car_crop,
+                            entry.plate_confidence if entry.plate_number != "Tidak Terbaca" else 0.0,
+                        )
+                        if entry.snapshot_path is None or snap_score > entry.best_snapshot_score * 1.08:
+                            snap_file = snapshots_dir / f"{entry.cartag_code}_{tid}.jpg"
+                            cv2.imwrite(str(snap_file), car_crop)
+                            entry.snapshot_path = str(snap_file)
+                            entry.best_snapshot_score = snap_score
 
                     # Draw bounding box & label on preview frame
                     cv2.rectangle(frame, (x1c, y1c), (x2c, y2c), (16, 185, 129), 2)

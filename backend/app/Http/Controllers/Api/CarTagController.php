@@ -313,10 +313,12 @@ class CarTagController extends Controller
         }
         $compact = preg_replace('/[^A-Z0-9]/', '', strtoupper($plate)) ?? '';
         $len = strlen($compact);
-        if ($len < 3) {
+        if ($len < 3 || ! preg_match('/[A-Z]/', $compact) || ! preg_match('/\d/', $compact)) {
             return [0, 0, 0.0];
         }
         if (preg_match('/^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$/', $compact)) {
+            $tier = 4;
+        } elseif (preg_match('/^[A-Z]{1,2}\d{5}[A-Z]{1,3}$/', $compact)) {
             $tier = 3;
         } elseif (preg_match('/^([A-Z]{1,2}\d{1,4}|\d{1,4}[A-Z]{1,3})$/', $compact)) {
             $tier = 2;
@@ -392,6 +394,8 @@ class CarTagController extends Controller
 
                 $knownPool = $historyTags->map(fn (CarTag $h) => [
                     'cartag_code' => $h->cartag_code,
+                    'vehicle_type' => $h->vehicle_type,
+                    'vehicle_type_confidence' => (float) $h->vehicle_type_confidence,
                     'plate_number' => $h->plate_number,
                     'plate_confidence' => (float) $h->plate_confidence,
                     'reid_embedding' => $h->reid_embedding ?? [],
@@ -404,8 +408,27 @@ class CarTagController extends Controller
                     $bestPlate = null;
                     $bestPlateConf = 0.0;
 
+                    $plateNumber = (string) ($item['plate_number'] ?? 'Tidak Terbaca');
+                    $plateConf = (float) ($item['plate_confidence'] ?? 0);
+                    $vType = (string) ($item['vehicle_type'] ?? 'unknown');
+                    $vTypeConf = (float) ($item['vehicle_type_confidence'] ?? 0);
+
                     if (! empty($emb)) {
                         foreach ($knownPool as $known) {
+                            if ($plateConf >= 0.55 && $known['plate_confidence'] >= 0.55 && $this->platesClearlyDifferent($plateNumber, (string) $known['plate_number'])) {
+                                continue;
+                            }
+                            $knownType = (string) ($known['vehicle_type'] ?? 'unknown');
+                            $knownTypeConf = (float) ($known['vehicle_type_confidence'] ?? 0);
+                            if (
+                                $vType !== 'unknown'
+                                && $knownType !== 'unknown'
+                                && $vTypeConf >= 0.65
+                                && $knownTypeConf >= 0.65
+                                && strtoupper($vType) !== strtoupper($knownType)
+                            ) {
+                                continue;
+                            }
                             $sim = CarTag::cosineSimilarity($emb, $known['reid_embedding']);
                             if ($sim >= $reidThreshold && $sim > $bestSim) {
                                 $bestSim = $sim;
@@ -423,8 +446,6 @@ class CarTagController extends Controller
                         $assignedCode = $bestCode;
                     }
 
-                    $plateNumber = $item['plate_number'] ?? 'Tidak Terbaca';
-                    $plateConf = (float) ($item['plate_confidence'] ?? 0);
                     if ($bestPlate !== null && $this->isBetterPlate($bestPlate, $bestPlateConf, $plateNumber, $plateConf)) {
                         $plateNumber = $bestPlate;
                         $plateConf = $bestPlateConf;
@@ -447,6 +468,8 @@ class CarTagController extends Controller
                     if ($bestCode === null) {
                         $knownPool[] = [
                             'cartag_code' => $assignedCode,
+                            'vehicle_type' => $vType,
+                            'vehicle_type_confidence' => $vTypeConf,
                             'plate_number' => $plateNumber,
                             'plate_confidence' => $plateConf,
                             'reid_embedding' => $emb,
@@ -497,6 +520,23 @@ class CarTagController extends Controller
                 'snapshot_url' => $tag->snapshot_path ? url("/api/v1/cartags/{$tag->id}/snapshot") : null,
             ])->values(),
         ];
+    }
+
+    private function platesClearlyDifferent(string $plateA, string $plateB): bool
+    {
+        if ($plateA === '' || $plateB === '' || $plateA === 'Tidak Terbaca' || $plateB === 'Tidak Terbaca') {
+            return false;
+        }
+        $a = preg_replace('/[^A-Z0-9]/', '', strtoupper($plateA)) ?? '';
+        $b = preg_replace('/[^A-Z0-9]/', '', strtoupper($plateB)) ?? '';
+        if (strlen($a) < 4 || strlen($b) < 4) {
+            return false;
+        }
+        if (str_contains($a, $b) || str_contains($b, $a)) {
+            return false;
+        }
+        similar_text($a, $b, $pct);
+        return $pct < 60.0;
     }
 }
 

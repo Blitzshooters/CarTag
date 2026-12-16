@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -155,6 +156,20 @@ fun CarTagApp(
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
+
+    DisposableEffect(state.isProcessing) {
+        if (state.isProcessing) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            view.keepScreenOn = true
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            view.keepScreenOn = false
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            view.keepScreenOn = false
+        }
+    }
 
     fun exitFullscreen() {
         fullscreenVideoUrl = null
@@ -461,10 +476,7 @@ fun CarTagApp(
                 )
 
                 NavTab.RESULTS -> ResultsAndReidScreen(
-                    state = state,
-                    onSaveLocal = { vm.saveCurrentJobEncrypted() },
-                    onMatchReid = vm::matchReid,
-                    onClearReidMatch = vm::clearReidMatch
+                    state = state
                 )
 
                 NavTab.SIMILAR -> SimilarSearchScreen(
@@ -702,21 +714,21 @@ private fun DetectAndPreviewScreen(
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ResultsAndReidScreen(
-    state: CarTagUiState,
-    onSaveLocal: () -> Unit,
-    onMatchReid: (CarTagDto, CarTagDto) -> Unit,
-    onClearReidMatch: () -> Unit
+    state: CarTagUiState
 ) {
     val job = state.currentJob
     val colors = MaterialTheme.colorScheme
     val tags = job?.carTags ?: emptyList()
 
-    var selectedA by remember(tags) { mutableStateOf(tags.firstOrNull()) }
-    var selectedB by remember(tags) { mutableStateOf(tags.getOrNull(1) ?: tags.firstOrNull()) }
-    var pickerTarget by remember { mutableStateOf<String?>(null) } // "A" or "B"
+    var targetTag by remember(tags) { mutableStateOf(tags.firstOrNull()) }
+    var showTargetPicker by remember { mutableStateOf(false) }
+    var compareAllHistory by remember { mutableStateOf(false) }
+    var topK by remember { mutableIntStateOf(10) }
+    var minCosine by remember { mutableFloatStateOf(0.0f) }
+    var rankedMatches by remember(tags, targetTag, compareAllHistory) {
+        mutableStateOf<List<Triple<CarTagDto, Double, String?>>?>(null)
+    }
     var previewTag by remember { mutableStateOf<CarTagDto?>(null) }
-
-    val similarityScore = state.reidMatchScore
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -733,113 +745,179 @@ private fun ResultsAndReidScreen(
                     MetricTile("Latensi (ms)", "%.1f".format(job?.avgLatencyMs ?: 0.0), Modifier.weight(1f))
                     MetricTile("Frame", "${job?.processedFrames ?: 0}", Modifier.weight(1f))
                 }
-                if (job?.status == "completed") {
-                    Spacer(Modifier.height(10.dp))
-                    FilledTonalButton(
-                        onClick = onSaveLocal,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Save, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Simpan Hasil ke SQLite Terenkripsi")
-                    }
-                }
             }
         }
 
-        if (tags.size >= 2) {
+        if (tags.isNotEmpty()) {
             item {
                 SectionCard(title = "PENCOCOKAN RE-ID EMBEDDING") {
                     Text(
-                        "Pilih dua CarTag ID (mendukung pencarian ratusan–ribuan ID):",
+                        "Pilih 1 kendaraan target dari video ini, lalu atur cakupan pembandingan:",
                         color = colors.onSurfaceVariant,
                         fontSize = 11.sp
                     )
                     Spacer(Modifier.height(10.dp))
-                    Row(
+                    ReidSelectorCard(
+                        label = "Mobil Target (Video Ini)",
+                        tag = targetTag,
+                        serverUrl = state.serverUrl,
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ReidSelectorCard(
-                            label = "Mobil A",
-                            tag = selectedA,
-                            serverUrl = state.serverUrl,
-                            modifier = Modifier.weight(1f),
-                            onClick = { pickerTarget = "A" },
-                            onImageClick = { selectedA?.let { previewTag = it } }
-                        )
-                        Icon(
-                            Icons.AutoMirrored.Filled.CompareArrows,
-                            contentDescription = null,
-                            tint = colors.secondary
-                        )
-                        ReidSelectorCard(
-                            label = "Mobil B",
-                            tag = selectedB,
-                            serverUrl = state.serverUrl,
-                            modifier = Modifier.weight(1f),
-                            onClick = { pickerTarget = "B" },
-                            onImageClick = { selectedB?.let { previewTag = it } }
-                        )
-                    }
+                        onClick = { showTargetPicker = true },
+                        onImageClick = { targetTag?.let { previewTag = it } }
+                    )
 
                     Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            val a = selectedA
-                            val b = selectedB
-                            if (a != null && b != null) onMatchReid(a, b)
-                        },
-                        enabled = selectedA != null && selectedB != null,
-                        modifier = Modifier.fillMaxWidth()
+                    Text("Bandingkan Terhadap:", fontSize = 11.sp, color = colors.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Hitung & Cocokkan Re-ID")
+                        FilterChip(
+                            selected = !compareAllHistory,
+                            onClick = { compareAllHistory = false },
+                            label = { Text("Video Ini Saja", fontSize = 12.sp, maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = compareAllHistory,
+                            onClick = { compareAllHistory = true },
+                            label = { Text("Seluruh Riwayat", fontSize = 12.sp, maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
 
-                    if (similarityScore != null) {
-                        val isSame = similarityScore >= 0.80
-                        val barColor = if (isSame) colors.primary else colors.tertiary
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Top Kendaraan Ditampilkan: $topK",
+                        color = colors.primary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = topK.toFloat(),
+                        onValueChange = { topK = kotlin.math.round(it).toInt().coerceIn(1, 50) },
+                        valueRange = 1f..50f
+                    )
+
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Minimal Cosine Similarity: ${"%.2f".format(minCosine)}",
+                        color = colors.primary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = minCosine,
+                        onValueChange = { minCosine = it },
+                        valueRange = 0.0f..0.95f
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            val t = targetTag ?: return@Button
+                            val pool: List<Pair<CarTagDto, String?>> = if (compareAllHistory) {
+                                state.allHistoryTags
+                                    .filter { it.tag.id != t.id }
+                                    .map { it.tag to "Riwayat #${it.jobId}: ${it.jobFilename}" }
+                            } else {
+                                tags.filter { it.id != t.id }.map { it to null }
+                            }
+                            rankedMatches = pool
+                                .map { (cand, src) -> Triple(cand, computeCosineSimilarity(t.reidEmbedding, cand.reidEmbedding), src) }
+                                .filter { it.second >= minCosine }
+                                .sortedByDescending { it.second }
+                                .take(topK)
+                        },
+                        enabled = targetTag != null,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (compareAllHistory) "Cocokkan ke Seluruh Riwayat" else "Cocokkan di Video Ini")
+                    }
+
+                    rankedMatches?.let { matches ->
                         Spacer(Modifier.height(10.dp))
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
-                                .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "Cosine: ${"%.4f".format(similarityScore)}",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = barColor
-                                )
-                                AssistChip(
-                                    onClick = {},
-                                    label = {
-                                        Text(
-                                            if (isSame) "Mobil Sama (≥0.80)" else "Mobil Berbeda",
-                                            fontSize = 11.sp,
-                                            color = barColor
+                        if (matches.isEmpty()) {
+                            Text(
+                                "Tidak ada kendaraan pembanding yang memenuhi batas minimal cosine.",
+                                fontSize = 12.sp,
+                                color = colors.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                matches.forEachIndexed { idx, (cand, score, srcLabel) ->
+                                    val isSame = score >= state.reidThreshold
+                                    val barColor = if (isSame) colors.primary else colors.tertiary
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(colors.surfaceVariant, RoundedCornerShape(10.dp))
+                                            .border(1.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
+                                            .padding(10.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            VehicleSnapshotImage(
+                                                snapshotUrl = resolveVideoUrl(cand.snapshotUrl, state.serverUrl),
+                                                modifier = Modifier
+                                                    .size(width = 64.dp, height = 48.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(enabled = cand.snapshotUrl != null) { previewTag = cand }
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "#${idx + 1} ${cand.cartagCode} (${cand.trackId})",
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 13.sp,
+                                                    color = colors.onSurface
+                                                )
+                                                Text(
+                                                    "${cand.vehicleType.uppercase()} • ${cand.plateNumber}",
+                                                    fontSize = 11.sp,
+                                                    color = colors.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (srcLabel != null) {
+                                                    Text(
+                                                        srcLabel,
+                                                        fontSize = 10.sp,
+                                                        color = colors.secondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                Text(
+                                                    "%.4f".format(score),
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 14.sp,
+                                                    color = barColor
+                                                )
+                                                Text(
+                                                    if (isSame) "Mobil Sama" else "Mobil Berbeda",
+                                                    fontSize = 10.sp,
+                                                    color = barColor
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { score.toFloat().coerceIn(0f, 1f) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(999.dp)),
+                                            color = barColor,
+                                            trackColor = colors.outlineVariant
                                         )
                                     }
-                                )
+                                }
                             }
-                            Spacer(Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { similarityScore.toFloat().coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(999.dp)),
-                                color = barColor,
-                                trackColor = colors.outlineVariant
-                            )
                         }
                     }
                 }
@@ -863,17 +941,16 @@ private fun ResultsAndReidScreen(
         }
     }
 
-    if (pickerTarget != null) {
+    if (showTargetPicker) {
         ReidSearchBottomSheet(
-            title = if (pickerTarget == "A") "Pilih Mobil A" else "Pilih Mobil B",
+            title = "Pilih Mobil Target (Video Ini)",
             tags = tags,
             serverUrl = state.serverUrl,
             onSelect = { chosen ->
-                if (pickerTarget == "A") selectedA = chosen else selectedB = chosen
-                onClearReidMatch()
-                pickerTarget = null
+                targetTag = chosen
+                showTargetPicker = false
             },
-            onDismiss = { pickerTarget = null }
+            onDismiss = { showTargetPicker = false }
         )
     }
 
@@ -884,6 +961,20 @@ private fun ResultsAndReidScreen(
             onDismiss = { previewTag = null }
         )
     }
+}
+
+private fun computeCosineSimilarity(a: List<Double>?, b: List<Double>?): Double {
+    if (a.isNullOrEmpty() || b.isNullOrEmpty() || a.size != b.size) return 0.0
+    var dot = 0.0
+    var na = 0.0
+    var nb = 0.0
+    for (i in a.indices) {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    val denom = kotlin.math.sqrt(na) * kotlin.math.sqrt(nb)
+    return if (denom > 1e-8) dot / denom else 0.0
 }
 
 @Composable

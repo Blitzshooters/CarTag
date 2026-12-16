@@ -81,7 +81,6 @@ def _post_callback(url: str, payload: dict[str, Any]) -> None:
 
 
 def _run_job(req: ProcessRequest) -> None:
-    assert pipeline_instance is not None
     key = str(req.job_id)
 
     def on_progress(prog: dict[str, Any]) -> None:
@@ -92,6 +91,12 @@ def _run_job(req: ProcessRequest) -> None:
             _post_callback(req.callback_url, {"status": "processing", **prog})
 
     try:
+        if not pipeline_ready_event.is_set():
+            pipeline_ready_event.wait(timeout=90)
+        if pipeline_error is not None:
+            raise RuntimeError(f"Pipeline GPU error: {pipeline_error}")
+        if pipeline_instance is None:
+            raise RuntimeError("Model GPU belum siap setelah batas tunggu 90 detik.")
         result = pipeline_instance.run(
             video_path=Path(req.video_path),
             output_video_path=Path(req.output_video_path),
@@ -132,12 +137,8 @@ def health() -> dict[str, Any]:
 
 @app.post("/process")
 def process_video(req: ProcessRequest) -> dict[str, Any]:
-    if not pipeline_ready_event.is_set():
-        pipeline_ready_event.wait(timeout=90)
     if pipeline_error is not None:
         raise HTTPException(status_code=500, detail=f"Pipeline GPU error: {pipeline_error}")
-    if pipeline_instance is None:
-        raise HTTPException(status_code=503, detail="Model GPU masih dimuat, silakan coba beberapa detik lagi.")
     key = str(req.job_id)
     with jobs_lock:
         jobs_state[key] = {

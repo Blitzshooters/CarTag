@@ -273,17 +273,46 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            var tempFile: File? = null
             try {
-                val tempFile = withContext(Dispatchers.IO) {
+                val stagedFile = withContext(Dispatchers.IO) {
                     val out = File(ctx.cacheDir, "upload_${System.currentTimeMillis()}.mp4")
                     ctx.contentResolver.openInputStream(uri)?.use { input ->
-                        out.outputStream().use { output -> input.copyTo(output) }
+                        out.outputStream().use { output -> input.copyTo(output, bufferSize = 65536) }
                     } ?: throw IllegalStateException("Gagal membaca berkas video")
                     out
                 }
+                tempFile = stagedFile
 
                 val api = CarTagApiClient.create(_uiState.value.serverUrl)
-                val body = tempFile.asRequestBody("video/mp4".toMediaType())
+                val totalBytes = stagedFile.length().coerceAtLeast(1L)
+                var lastPct = -1
+                val body = object : okhttp3.RequestBody() {
+                    override fun contentType() = "video/mp4".toMediaType()
+                    override fun contentLength() = stagedFile.length()
+                    override fun writeTo(sink: okio.BufferedSink) {
+                        val buf = ByteArray(65536)
+                        var uploaded = 0L
+                        stagedFile.inputStream().use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                sink.write(buf, 0, read)
+                                uploaded += read
+                                val pct = ((uploaded * 100) / totalBytes).toInt().coerceIn(0, 100)
+                                if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                                    lastPct = pct
+                                    val msg = if (pct >= 100) {
+                                        "Berkas terkirim, menyiapkan pemrosesan GPU..."
+                                    } else {
+                                        "Mengunggah video ke server... $pct%"
+                                    }
+                                    _uiState.update { it.copy(statusText = msg) }
+                                }
+                            }
+                        }
+                    }
+                }
                 val part = MultipartBody.Part.createFormData("video", _uiState.value.selectedVideoName, body)
                 val confPart = String.format("%.2f", _uiState.value.confidenceThreshold)
                     .toRequestBody("text/plain".toMediaType())
@@ -295,7 +324,6 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                 val resp = withContext(Dispatchers.IO) {
                     api.uploadVideo(part, confPart, detectFpsPart, reidThreshPart)
                 }
-                tempFile.delete()
 
                 _uiState.update {
                     it.copy(
@@ -311,6 +339,8 @@ class CarTagViewModel(application: Application) : AndroidViewModel(application) 
                         statusText = "Gagal: ${e.localizedMessage ?: "Error upload"}"
                     )
                 }
+            } finally {
+                tempFile?.delete()
             }
         }
     }
